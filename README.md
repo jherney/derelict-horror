@@ -16,8 +16,10 @@ then reach the escape pod. The pod beacon turns green once the ship has
 enough power. If the alien catches you, it's over.
 
 The alien wanders the ship, but if it gets line of sight on you within ~14 m
-it will hunt. Sprint if you have to. Listen: your heartbeat gets faster as it
-closes in, and you'll hear it skitter when it's close.
+it will hunt. It keeps chasing for 10 seconds after losing sight of you, so
+breaking line of sight buys you time, not safety. Sprint if you have to.
+Listen: your heartbeat gets faster as it closes in, and you'll hear it skitter
+when it's close.
 
 ## Controls
 
@@ -25,7 +27,7 @@ closes in, and you'll hear it skitter when it's close.
 |---|---|
 | Mouse | Look (click the window to capture the cursor) |
 | W / A / S / D | Move |
-| Shift | Sprint |
+| Shift | Sprint (5-second stamina reserve; release to recover after exhaustion) |
 | Enter | Restart after caught / escaped |
 | Esc | Release the cursor |
 
@@ -40,27 +42,67 @@ minutes. On Linux you may need the usual Bevy system deps first
 (`libasound2-dev libudev-dev libx11-dev libwayland-dev xorg-dev` or the
 Wayland equivalents; see <https://bevyengine.org/learn/quick-start/getting-started/setup/>).
 
+## Performance
+
+The flashlight casts a real-time shadow map, which is the expensive part on
+integrated graphics. Three presets trade image quality for frame time:
+
+| Preset | MSAA | Flashlight shadows |
+|---|---|---|
+| `low` | off | off |
+| `medium` (default) | off | 1024² |
+| `high` | 4x | 2048² |
+
+Pick one at launch:
+
+```bash
+DERELICT_QUALITY=low cargo run --release
+```
+
+Two more environment variables help when measuring:
+
+- `DERELICT_STATS=1` logs FPS and frame time once a second.
+- `DERELICT_RUN_SECS=<n>` exits after n seconds, so a benchmark run can be
+  scripted.
+
 ## How it's built
 
-- **World** — a hand-authored ASCII map (`map::CELLS` in `src/main.rs`) is
-  turned into walls, a floor, a ceiling, red emergency lights, cell pickups,
-  and an escape-pod doorframe.
+- **World** — a hand-authored ASCII map (`src/map.rs`) is compiled once into a
+  flat wall grid. Only the wall faces that border open floor are emitted, and
+  they are merged into a single mesh: one draw call per pass instead of one per
+  wall tile, in the main pass and in the flashlight's shadow pass. The grid
+  also answers wall queries, exact line-of-sight (grid traversal, so a sight
+  line cannot tunnel between two sampled points), and a precomputed
+  next-step table used by the alien's chase.
 - **Textures** — a xorshift-based noise function writes RGBA data straight
   into a Bevy `Image` with nearest sampling, so the walls read as grimy
-  panels without any image files.
+  panels without any image files (`src/assets.rs`).
 - **Audio** — samples are synthesized (sweeps, filtered noise, pulse
   envelopes), wrapped in a PCM WAV container, and decoded by Bevy's `wav`
   feature. The looping drone is tuned to a whole number of cycles so it
-  loops seamlessly.
+  loops seamlessly (`src/audio.rs`).
 - **Alien AI** — two modes: wander (random neighbouring-cell targets) and
-  hunt (direct pursuit when it has line of sight).
+  hunt (shortest-path pursuit for 10 s after it loses you). Chase steering is
+  a table lookup, so it costs no per-frame allocation or search.
+- **HUD** — Bevy UI text; the cell counter is only rebuilt when the count
+  changes, and the stamina bar only updates when its 10% display level changes.
+- **Sprint stamina** — sprinting drains a five-second reserve; it recovers while
+  walking or standing still. Exhaustion requires releasing Shift before sprinting
+  is available again.
+
+## Tests
+
+`cargo test` covers the map (every open cell reachable, every chase step
+strictly closer to its target, sight lines blocked by walls), the merged wall
+mesh (only visible faces, outward winding), the WAV container and the synth
+levels, and the win condition.
 
 ## Roadmap
 
 - [ ] Multiple maps / procedurally generated layouts
 - [ ] Alien limb animation and a proper model silhouette
 - [ ] Hiding mechanics (lockers, vents)
-- [ ] Stamina for sprinting
+- [x] Stamina for sprinting
 - [ ] Footstep sounds (yours and its), positional audio tuning
 - [ ] WASM browser build
 - [ ] Settings menu (sensitivity, volume, brightness)

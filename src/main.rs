@@ -1,81 +1,35 @@
+//! DERELICT: a first-person alien horror game on a dying ship.
+//!
+//! The world, textures and audio are all generated at startup; there are no
+//! binary assets. This file owns the play loop (player, alien, pickups, UI).
+//! The map, the synthesized sounds, the generated render assets and the
+//! quality presets each live in their own module.
+
+// Bevy systems declare their data access as a query type; the alternation of
+// component filters is the API, not accidental complexity.
+#![allow(clippy::type_complexity)]
+
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use bevy::asset::RenderAssetUsages;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
-use std::f32::consts::PI;
-use std::sync::Arc;
 
-// ------------------------------------------------------------- map definition
-mod map {
-    pub const SIZE: f32 = 3.5; // world units per cell
-    pub const W: i32 = 15;
-    pub const H: i32 = 13;
-    pub const WALL_H: f32 = 3.0;
+mod assets;
+mod audio;
+mod map;
+mod perf;
+mod quality;
 
-    pub const CELLS: &[&str] = &[
-        "###############",
-        "#S....#...C...#",
-        "#.###.#.#####.#",
-        "#...#.#...#...#",
-        "###.#.###.#.###",
-        "#...#.....#.#.#",
-        "#.#######.#...#",
-        "#C.#....#.#####",
-        "#..#.A#.#...C.#",
-        "##.#.##.###...#",
-        "#..#....#..#..#",
-        "#.#####.#..#.E#",
-        "###############",
-    ];
-
-    pub fn cell(c: i32, r: i32) -> char {
-        CELLS[r as usize].chars().nth(c as usize).unwrap_or('#')
-    }
-
-    pub fn is_wall(c: i32, r: i32) -> bool {
-        if c < 0 || r < 0 || c >= W || r >= H {
-            return true;
-        }
-        cell(c, r) == '#'
-    }
-
-    pub fn world_to_cell(x: f32, z: f32) -> (i32, i32) {
-        (
-            (x / SIZE + (W as f32 - 1.0) / 2.0).round() as i32,
-            (z / SIZE + (H as f32 - 1.0) / 2.0).round() as i32,
-        )
-    }
-
-    pub fn cell_to_world(c: i32, r: i32) -> (f32, f32) {
-        (
-            (c as f32 - (W as f32 - 1.0) / 2.0) * SIZE,
-            (r as f32 - (H as f32 - 1.0) / 2.0) * SIZE,
-        )
-    }
-
-    pub fn is_wall_at_world(x: f32, z: f32) -> bool {
-        let (c, r) = world_to_cell(x, z);
-        is_wall(c, r)
-    }
-
-    pub fn find_all(ch: char) -> Vec<(i32, i32)> {
-        let mut out = Vec::new();
-        for r in 0..H {
-            for c in 0..W {
-                if cell(c, r) == ch {
-                    out.push((c, r));
-                }
-            }
-        }
-        out
-    }
-}
+use assets::{MaterialBank, MeshBank};
+use audio::SoundBank;
+use quality::Quality;
 
 // ------------------------------------------------------------------- gameplay
 const EYE_HEIGHT: f32 = 1.55;
 const WALK_SPEED: f32 = 4.0;
 const SPRINT_SPEED: f32 = 6.5;
+const STAMINA_MAX: f32 = 5.0;
+const STAMINA_DRAIN_PER_SEC: f32 = 1.0;
+const STAMINA_RECOVER_PER_SEC: f32 = 1.5;
 const PLAYER_RADIUS: f32 = 0.45;
 const MOUSE_SENS: f32 = 0.0022;
 
@@ -88,7 +42,15 @@ const ALIEN_WANDER_SPEED: f32 = 1.4;
 const ALIEN_HUNT_SPEED: f32 = 3.4;
 const ALIEN_CATCH_DIST: f32 = 1.1;
 const ALIEN_GIVE_UP: f32 = 18.0;
+const ALIEN_LOSE_TRACK_SECS: f32 = 10.0;
 
+/// Longest simulation step. After a hitch the world slows down instead of
+/// letting an actor move farther than a wall is thick in a single frame.
+const MAX_STEP: f32 = 0.05;
+
+const FLASHLIGHT_LUMENS: f32 = 420_000.0;
+
+/// True when the player's collision square overlaps a wall.
 fn blocked(x: f32, z: f32) -> bool {
     for dx in [-PLAYER_RADIUS, 0.0, PLAYER_RADIUS] {
         for dz in [-PLAYER_RADIUS, 0.0, PLAYER_RADIUS] {
@@ -101,14 +63,13 @@ fn blocked(x: f32, z: f32) -> bool {
 }
 
 fn has_los(a: Vec3, b: Vec3) -> bool {
-    let steps = (a.distance(b) / 0.5).max(1.0) as i32;
-    for i in 1..steps {
-        let p = a.lerp(b, i as f32 / steps as f32);
-        if map::is_wall_at_world(p.x, p.z) {
-            return false;
-        }
-    }
-    true
+    map::has_los(a.xz(), b.xz())
+}
+
+/// Horizontal distance to the pod. The pod's beacon light sits above the floor,
+/// so a 3D distance would make its radius shrink with the light's height.
+fn pod_distance(player: Vec3, pod: Vec3) -> f32 {
+    Vec2::new(player.x - pod.x, player.z - pod.z).length()
 }
 
 // ------------------------------------------------------------------game state
@@ -126,6 +87,8 @@ struct PlayerRoot {
     yaw: f32,
     pitch: f32,
     bob: f32,
+    stamina: f32,
+    sprint_exhausted: bool,
 }
 
 #[derive(Component)]
@@ -144,6 +107,27 @@ enum AlienMode {
 struct Alien {
     mode: AlienMode,
     target: (i32, i32),
+    // seconds since the alien last had line of sight on the player while hunting
+    lost_for: f32,
+}
+
+/// Hunt/wander switching. A hunt keeps pursuing along the grid path for
+/// ALIEN_LOSE_TRACK_SECS after losing sight, then gives up.
+fn track_player(alien: &mut Alien, dist: f32, los: bool, dt: f32) {
+    match alien.mode {
+        AlienMode::Wander => {
+            if dist < ALIEN_SIGHT && los {
+                alien.mode = AlienMode::Hunt;
+                alien.lost_for = 0.0;
+            }
+        }
+        AlienMode::Hunt => {
+            alien.lost_for = if los { 0.0 } else { alien.lost_for + dt };
+            if dist > ALIEN_GIVE_UP || alien.lost_for > ALIEN_LOSE_TRACK_SECS {
+                alien.mode = AlienMode::Wander;
+            }
+        }
+    }
 }
 
 #[derive(Component)]
@@ -154,6 +138,11 @@ struct PodLight;
 
 #[derive(Component)]
 struct HudCells;
+
+#[derive(Component)]
+struct HudStamina {
+    displayed_level: u8,
+}
 
 // Despawned & respawned when a round restarts.
 #[derive(Component)]
@@ -183,227 +172,38 @@ impl Rng {
     }
 }
 
-#[derive(Resource, Clone)]
-struct MeshBank {
-    unit_box: Handle<Mesh>,
-    sphere: Handle<Mesh>,
-}
-
-#[derive(Resource, Clone)]
-struct MaterialBank {
-    wall: Handle<StandardMaterial>,
-    floor: Handle<StandardMaterial>,
-    ceiling: Handle<StandardMaterial>,
-    alien_skin: Handle<StandardMaterial>,
-    alien_eye: Handle<StandardMaterial>,
-    cell: Handle<StandardMaterial>,
-    pod: Handle<StandardMaterial>,
-}
-
-#[derive(Resource)]
-struct SoundBank {
-    drone: Handle<AudioSource>,
-    heartbeat: Handle<AudioSource>,
-    skitter: Handle<AudioSource>,
-    screech: Handle<AudioSource>,
-    chime: Handle<AudioSource>,
-    win: Handle<AudioSource>,
-}
-
 #[derive(Resource, Default)]
 struct Collected(u32);
 
 #[derive(Resource)]
 struct Pulse(Timer);
 
-// ------------------------------------------------------------------ textures
-// Grimy metal panels: xorshift noise + seam lines, written straight into an
-// Image. Same zero-asset trick as the sprite project.
-fn noise_state(seed: u32) -> impl FnMut() -> f32 {
-    let mut s = seed.max(1);
-    move || {
-        s ^= s << 13;
-        s ^= s >> 17;
-        s ^= s << 5;
-        (s % 10_000) as f32 / 10_000.0
-    }
+/// The flashlight's brown-out/strobe state. It is deliberately time driven:
+/// rolling random numbers every frame turned the light into a 60 Hz strobe and
+/// marked the light as changed (re-extracted, re-uploaded) on every frame.
+#[derive(Resource)]
+struct Flicker {
+    next_in: f32,
 }
 
-fn panel_texture(size: u32, base: [f32; 3], seed: u32) -> Image {
-    let mut rng = noise_state(seed);
-    let mut data = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let n = rng();
-            // darker blotches + panel seams every 16 px
-            let seam = (x % 16 == 0) || (y % 16 == 0);
-            let shade = (0.55 + n * 0.45) * if seam { 0.45 } else { 1.0 };
-            let i = ((y * size + x) * 4) as usize;
-            data[i] = (base[0] * shade) as u8;
-            data[i + 1] = (base[1] * shade) as u8;
-            data[i + 2] = (base[2] * shade) as u8;
-            data[i + 3] = 255;
-        }
-    }
-    let mut img = Image::new(
-        Extent3d {
-            width: size,
-            height: size,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        data,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::default(),
-    );
-    img.sampler = bevy::image::ImageSampler::nearest();
-    img
-}
-
-// ----------------------------------------------------------------- audio synth
-const SAMPLE_RATE: u32 = 44100;
-
-fn wav_bytes(samples: &[i16]) -> Vec<u8> {
-    let data_len = (samples.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + data_len as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_len).to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
-    for s in samples {
-        out.extend_from_slice(&s.to_le_bytes());
-    }
-    out
-}
-
-fn into_source(samples: Vec<i16>) -> AudioSource {
-    AudioSource {
-        bytes: Arc::from(wav_bytes(&samples).into_boxed_slice()),
-    }
-}
-
-// 10-second low ship drone, tuned so every partial completes whole cycles
-// inside the buffer -> loops seamlessly.
-fn drone(vol: f32) -> Vec<i16> {
-    let n = (SAMPLE_RATE * 10) as usize;
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        let lfo = 0.75 + 0.25 * (2.0 * PI * 0.2 * t).sin();
-        let s = 0.55 * (2.0 * PI * 50.0 * t).sin()
-            + 0.30 * (2.0 * PI * 75.0 * t).sin()
-            + 0.15 * (2.0 * PI * 25.0 * t).sin();
-        out.push((s * lfo * vol * 32767.0) as i16);
-    }
-    out
-}
-
-// lub-DUB over one second; played repeatedly with a gap scaled to distance.
-fn heartbeat(vol: f32) -> Vec<i16> {
-    let n = SAMPLE_RATE as usize;
-    let mut out = Vec::with_capacity(n);
-    let g = |t: f32, c: f32, w: f32| (-((t - c) / w).powi(2)).exp();
-    for i in 0..n {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        let thump = (2.0 * PI * 55.0 * t).sin() * g(t, 0.12, 0.035)
-            + 0.65 * (2.0 * PI * 48.0 * t).sin() * g(t, 0.42, 0.045);
-        out.push((thump * vol * 32767.0) as i16);
-    }
-    out
-}
-
-// Cluster of dry high-frequency clicks in dark corners.
-fn skitter(vol: f32) -> Vec<i16> {
-    let n = (SAMPLE_RATE as f32 * 0.45) as usize;
-    let mut out = vec![0i16; n];
-    let mut rng = noise_state(0xC3A5);
-    let mut i = 0;
-    while i < n {
-        i += (rng() * n as f32 * 0.12) as usize;
-        let freq = 900.0 + rng() * 1600.0;
-        let len = (SAMPLE_RATE as f32 * 0.012) as usize;
-        for k in 0..len.min(n.saturating_sub(i)) {
-            let tt = k as f32 / SAMPLE_RATE as f32;
-            let env = 1.0 - k as f32 / len as f32;
-            out[i + k] = ((2.0 * PI * freq * tt).sin() * env * vol * 32767.0) as i16;
-        }
-        i += len;
-    }
-    out
-}
-
-// Harsh descending shriek on the kill.
-fn screech(vol: f32) -> Vec<i16> {
-    let n = (SAMPLE_RATE as f32 * 1.1) as usize;
-    let mut out = Vec::with_capacity(n);
-    let mut rng = noise_state(0x5EC1);
-    let mut phase = 0.0f32;
-    for i in 0..n {
-        let frac = i as f32 / n as f32;
-        let freq = 820.0 - 620.0 * frac;
-        phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
-        let s = 0.7 * phase.sin() + 0.3 * (rng() * 2.0 - 1.0);
-        let env = (1.0 - frac).powi(2);
-        out.push((s * env * vol * 32767.0) as i16);
-    }
-    out
-}
-
-// Two soft rising notes (cell pickup).
-fn chime(vol: f32) -> Vec<i16> {
-    let per = (SAMPLE_RATE as f32 * 0.16) as usize;
-    let mut out = Vec::with_capacity(per * 3);
-    for (idx, &freq) in [660.0f32, 990.0].iter().enumerate() {
-        let len = if idx == 1 { per * 2 } else { per };
-        let mut phase = 0.0f32;
-        for k in 0..len {
-            phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
-            let env = (1.0 - k as f32 / len as f32).powi(2);
-            out.push((phase.sin() * env * vol * 32767.0) as i16);
-        }
-    }
-    out
-}
-
-// Rising arpeggio held at the top (escaped).
-fn win_jingle(vol: f32) -> Vec<i16> {
-    let per = (SAMPLE_RATE as f32 * 0.13) as usize;
-    let notes = [329.63f32, 415.30, 554.37, 659.26];
-    let mut out = Vec::with_capacity(per * notes.len() + per);
-    let last = notes.len() - 1;
-    for (idx, &freq) in notes.iter().enumerate() {
-        let len = if idx == last { per * 2 } else { per };
-        let mut phase = 0.0f32;
-        for k in 0..len {
-            phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
-            let env = if idx == last {
-                (1.0 - k as f32 / len as f32).powi(2)
-            } else {
-                0.9
-            };
-            out.push((phase.sin() * env * vol * 32767.0) as i16);
-        }
-    }
-    out
-}
-
-// ----------------------------------------------------------------------- setup
+// ----------------------------------------------------------------------- app
 fn main() {
+    let quality = Quality::from_env();
+    info!("quality preset: {}", quality.name());
+
     App::new()
         .insert_resource(ClearColor(Color::BLACK))
         .insert_resource(GlobalAmbientLight {
             brightness: 6.0,
             ..default()
         })
+        .insert_resource(quality.shadow_map())
+        .insert_resource(quality)
+        .insert_resource(Rng {
+            state: 0x853C_49E6_748F_EA28,
+        })
+        .insert_resource(Pulse(Timer::from_seconds(1.2, TimerMode::Repeating)))
+        .insert_resource(Flicker { next_in: 3.0 })
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "DERELICT".into(),
@@ -412,12 +212,9 @@ fn main() {
             }),
             ..default()
         }))
+        .add_plugins(perf::PerfPlugin)
         .init_state::<GameState>()
         .init_resource::<Collected>()
-        .insert_resource(Rng {
-            state: 0x853C_49E6_748F_EA28,
-        })
-        .insert_resource(Pulse(Timer::from_seconds(1.2, TimerMode::Repeating)))
         .add_systems(Startup, setup)
         .add_systems(
             Update,
@@ -434,83 +231,36 @@ fn main() {
             )
                 .run_if(in_state(GameState::Playing)),
         )
-        .add_systems(Update, grab_cursor_on_click)
-        .add_systems(Update, restart_game.run_if(not(in_state(GameState::Playing))))
+        .add_systems(Update, (grab_cursor_on_click, release_cursor_on_escape))
+        .add_systems(
+            Update,
+            restart_game.run_if(not(in_state(GameState::Playing))),
+        )
         .add_systems(OnEnter(GameState::Caught), show_caught)
         .add_systems(OnEnter(GameState::Escaped), show_escaped)
         .run();
 }
 
+// ----------------------------------------------------------------------- setup
 fn setup(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut audio: ResMut<Assets<AudioSource>>,
+    mut audio_assets: ResMut<Assets<AudioSource>>,
+    quality: Res<Quality>,
 ) {
-    // --- materials ----------------------------------------------------------
-    let wall_tex = images.add(panel_texture(64, [150.0, 140.0, 132.0], 0x1FEA));
-    let floor_tex = images.add(panel_texture(64, [120.0, 118.0, 118.0], 0xF100));
-    let ceil_tex = images.add(panel_texture(64, [90.0, 88.0, 92.0], 0xC311));
+    // Build the pathfinding tables during loading, not during the first chase.
+    map::warm();
 
-    let mats = MaterialBank {
-        wall: materials.add(StandardMaterial {
-            base_color_texture: Some(wall_tex),
-            perceptual_roughness: 0.85,
-            ..default()
-        }),
-        floor: materials.add(StandardMaterial {
-            base_color_texture: Some(floor_tex),
-            perceptual_roughness: 0.95,
-            ..default()
-        }),
-        ceiling: materials.add(StandardMaterial {
-            base_color_texture: Some(ceil_tex),
-            perceptual_roughness: 0.9,
-            ..default()
-        }),
-        alien_skin: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.015, 0.015, 0.02),
-            perceptual_roughness: 0.6,
-            ..default()
-        }),
-        alien_eye: materials.add(StandardMaterial {
-            base_color: Color::BLACK,
-            emissive: LinearRgba::new(12.0, 0.15, 0.1, 1.0),
-            ..default()
-        }),
-        cell: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.2, 0.9, 0.95),
-            emissive: LinearRgba::new(0.5, 6.0, 7.0, 1.0),
-            ..default()
-        }),
-        pod: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.35, 0.4, 0.45),
-            metallic: 0.7,
-            perceptual_roughness: 0.4,
-            ..default()
-        }),
-    };
-
-    let mesh_bank = MeshBank {
-        unit_box: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
-        sphere: meshes.add(Sphere::new(0.5).mesh().uv(16, 12)),
-    };
-
-    let sounds = SoundBank {
-        drone: audio.add(into_source(drone(0.35))),
-        heartbeat: audio.add(into_source(heartbeat(0.5))),
-        skitter: audio.add(into_source(skitter(0.35))),
-        screech: audio.add(into_source(screech(0.7))),
-        chime: audio.add(into_source(chime(0.45))),
-        win: audio.add(into_source(win_jingle(0.5))),
-    };
+    let (mesh_bank, mats) = assets::build(&mut images, &mut meshes, &mut materials);
+    let sounds = SoundBank::load(&mut audio_assets);
 
     // --- static environment (never respawned) -------------------------------
     build_environment(&mut commands, &mesh_bank, &mats);
 
     // --- round entities -----------------------------------------------------
-    spawn_player(&mut commands);
+    spawn_player(&mut commands, &quality);
     spawn_alien(&mut commands, &mesh_bank, &mats);
     spawn_cells(&mut commands, &mesh_bank, &mats);
 
@@ -543,20 +293,15 @@ fn build_environment(commands: &mut Commands, mesh_bank: &MeshBank, mats: &Mater
         ));
     }
 
-    // walls
-    for r in 0..map::H {
-        for c in 0..map::W {
-            if map::is_wall(c, r) {
-                let (x, z) = map::cell_to_world(c, r);
-                commands.spawn((
-                    Mesh3d(mesh_bank.unit_box.clone()),
-                    MeshMaterial3d(mats.wall.clone()),
-                    Transform::from_xyz(x, map::WALL_H / 2.0, z)
-                        .with_scale(Vec3::splat(map::SIZE).with_y(map::WALL_H)),
-                ));
-            }
-        }
-    }
+    // All wall faces in one entity. Splitting the ship into 195 wall cubes cost
+    // a draw call and a transform per tile, in the main pass and again in the
+    // flashlight's shadow pass, and most of those faces were sealed inside
+    // solid walls.
+    commands.spawn((
+        Mesh3d(mesh_bank.walls.clone()),
+        MeshMaterial3d(mats.wall.clone()),
+        Transform::default(),
+    ));
 
     // sparse red emergency lights
     let mut placed = 0;
@@ -606,7 +351,7 @@ fn build_environment(commands: &mut Commands, mesh_bank: &MeshBank, mats: &Mater
     }
 }
 
-fn spawn_player(commands: &mut Commands) {
+fn spawn_player(commands: &mut Commands, quality: &Quality) {
     let (c, r) = map::find_all('S').first().copied().unwrap_or((1, 1));
     let (x, z) = map::cell_to_world(c, r);
 
@@ -616,14 +361,19 @@ fn spawn_player(commands: &mut Commands) {
                 yaw: 0.0,
                 pitch: 0.0,
                 bob: 0.0,
+                stamina: STAMINA_MAX,
+                sprint_exhausted: false,
             },
             Transform::from_xyz(x, 0.0, z),
-            GlobalTransform::default(),
+            // Children carry meshes and a light, so the root needs visibility
+            // for their inherited visibility to be well formed.
+            Visibility::default(),
             Round,
         ))
         .with_children(|root| {
             root.spawn((
                 Camera3d::default(),
+                quality.msaa(),
                 Transform::from_xyz(0.0, EYE_HEIGHT, 0.0),
                 HeadCam,
             ))
@@ -631,11 +381,11 @@ fn spawn_player(commands: &mut Commands) {
                 cam.spawn((
                     SpotLight {
                         color: Color::srgb(1.0, 0.95, 0.85),
-                        intensity: 420_000.0,
+                        intensity: FLASHLIGHT_LUMENS,
                         range: 26.0,
                         inner_angle: 0.35,
                         outer_angle: 0.55,
-                        shadow_maps_enabled: true,
+                        shadow_maps_enabled: quality.flashlight_shadows(),
                         ..default()
                     },
                     Transform::from_xyz(0.22, -0.18, 0.0)
@@ -655,9 +405,10 @@ fn spawn_alien(commands: &mut Commands, mesh_bank: &MeshBank, mats: &MaterialBan
             Alien {
                 mode: AlienMode::Wander,
                 target: (c, r),
+                lost_for: 0.0,
             },
             Transform::from_xyz(x, 0.0, z),
-            GlobalTransform::default(),
+            Visibility::default(),
             Round,
         ))
         .with_children(|root| {
@@ -727,7 +478,7 @@ fn spawn_hud(commands: &mut Commands) {
             top: Val::Px(14.0),
             ..default()
         },
-        Text::new("CELLS 0/3"),
+        Text::new(format!("CELLS 0/{CELLS_TO_WIN}")),
         TextFont {
             font_size: FontSize::Px(22.0),
             ..default()
@@ -739,10 +490,29 @@ fn spawn_hud(commands: &mut Commands) {
         Node {
             position_type: PositionType::Absolute,
             left: Val::Px(16.0),
+            top: Val::Px(44.0),
+            ..default()
+        },
+        Text::new(stamina_label(STAMINA_MAX)),
+        TextFont {
+            font_size: FontSize::Px(16.0),
+            ..default()
+        },
+        TextColor(Color::srgb(0.65, 0.85, 0.75)),
+        HudStamina {
+            displayed_level: 10,
+        },
+    ));
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(16.0),
             bottom: Val::Px(14.0),
             ..default()
         },
-        Text::new("WASD move · SHIFT sprint · find 3 cells, reach the pod"),
+        Text::new(format!(
+            "WASD move · SHIFT sprint · find {CELLS_TO_WIN} cells, reach the pod"
+        )),
         TextFont {
             font_size: FontSize::Px(14.0),
             ..default()
@@ -760,6 +530,18 @@ fn grab_cursor_on_click(
         if let Ok(mut c) = cursors.single_mut() {
             c.grab_mode = CursorGrabMode::Confined;
             c.visible = false;
+        }
+    }
+}
+
+fn release_cursor_on_escape(
+    kb: Res<ButtonInput<KeyCode>>,
+    mut cursors: Query<&mut CursorOptions, With<PrimaryWindow>>,
+) {
+    if kb.just_pressed(KeyCode::Escape) {
+        if let Ok(mut c) = cursors.single_mut() {
+            c.grab_mode = CursorGrabMode::None;
+            c.visible = true;
         }
     }
 }
@@ -791,6 +573,8 @@ fn player_move(
     let Ok((mut player, mut root_t)) = root_q.single_mut() else {
         return;
     };
+    let dt = time.delta_secs().min(MAX_STEP);
+
     let mut wish = Vec2::ZERO;
     if kb.pressed(KeyCode::KeyW) {
         wish.y += 1.0;
@@ -805,19 +589,17 @@ fn player_move(
         wish.x += 1.0;
     }
 
-    let mut moving = false;
-    if wish.length_squared() > 0.0 {
-        moving = true;
+    let moving = wish.length_squared() > 0.0;
+    let sprint_requested = kb.pressed(KeyCode::ShiftLeft) || kb.pressed(KeyCode::ShiftRight);
+    let sprinting = update_stamina(&mut player, sprint_requested, moving, dt);
+    let speed = if sprinting { SPRINT_SPEED } else { WALK_SPEED };
+
+    if moving {
         wish = wish.normalize();
-        let speed = if kb.pressed(KeyCode::ShiftLeft) {
-            SPRINT_SPEED
-        } else {
-            WALK_SPEED
-        };
         let yaw = player.yaw;
         let fwd = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
         let right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
-        let step = (fwd * wish.y + right * wish.x) * speed * time.delta_secs();
+        let step = (fwd * wish.y + right * wish.x) * speed * dt;
 
         let p = root_t.translation;
         if !blocked(p.x + step.x, p.z) {
@@ -826,26 +608,43 @@ fn player_move(
         if !blocked(root_t.translation.x, p.z + step.z) {
             root_t.translation.z += step.z;
         }
-        player.bob += speed * time.delta_secs();
+        player.bob += speed * dt;
     }
 
     // subtle head-bob while moving
     if let Ok(mut cam_t) = cam_q.single_mut() {
-        let lift = if moving { (player.bob * 7.5).sin() * 0.035 } else { 0.0 };
+        let lift = if moving {
+            (player.bob * 7.5).sin() * 0.035
+        } else {
+            0.0
+        };
         cam_t.translation.y = EYE_HEIGHT + lift;
     }
 }
 
-fn flashlight_flicker(mut rng: ResMut<Rng>, mut q: Query<&mut SpotLight, With<Flashlight>>) {
+fn flashlight_flicker(
+    time: Res<Time>,
+    mut rng: ResMut<Rng>,
+    mut flicker: ResMut<Flicker>,
+    mut q: Query<&mut SpotLight, With<Flashlight>>,
+) {
+    flicker.next_in -= time.delta_secs();
+    if flicker.next_in > 0.0 {
+        return;
+    }
+
+    let roll = rng.roll();
+    let (intensity, hold) = if roll < 0.06 {
+        (FLASHLIGHT_LUMENS * 0.1, 0.04 + rng.roll() * 0.12) // brown-out dip
+    } else if roll < 0.13 {
+        (FLASHLIGHT_LUMENS * 1.5, 0.03 + rng.roll() * 0.05) // overvoltage strobe
+    } else {
+        (FLASHLIGHT_LUMENS, 0.6 + rng.roll() * 2.5)
+    };
+    flicker.next_in = hold;
+
     for mut light in &mut q {
-        let roll = rng.roll();
-        light.intensity = if roll < 0.04 {
-            45_000.0 // brown-out dip
-        } else if roll < 0.06 {
-            620_000.0 // overvoltage strobe
-        } else {
-            420_000.0
-        };
+        light.intensity = intensity;
     }
 }
 
@@ -859,31 +658,20 @@ fn alien_ai(
     mut alien_q: Query<(&mut Alien, &mut Transform), Without<PlayerRoot>>,
     mut next: ResMut<NextState<GameState>>,
 ) {
-    let (Ok(p_t), Ok((mut alien, mut a_t))) = (player_q.single(), alien_q.single_mut())
-    else {
+    let (Ok(p_t), Ok((mut alien, mut a_t))) = (player_q.single(), alien_q.single_mut()) else {
         return;
     };
 
     let dist = p_t.translation.distance(a_t.translation);
     let los = has_los(a_t.translation, p_t.translation);
 
-    // mode switching
-    match alien.mode {
-        AlienMode::Wander => {
-            if dist < ALIEN_SIGHT && los {
-                alien.mode = AlienMode::Hunt;
-            }
-        }
-        AlienMode::Hunt => {
-            if dist > ALIEN_GIVE_UP || !los {
-                alien.mode = AlienMode::Wander;
-                let (ac, ar) = map::world_to_cell(a_t.translation.x, a_t.translation.z);
-                alien.target = (ac, ar);
-            }
-        }
+    let dt = time.delta_secs().min(MAX_STEP);
+    let was_hunting = alien.mode == AlienMode::Hunt;
+    track_player(&mut alien, dist, los, dt);
+    if was_hunting && alien.mode == AlienMode::Wander {
+        let (ac, ar) = map::world_to_cell(a_t.translation.x, a_t.translation.z);
+        alien.target = (ac, ar);
     }
-
-    let dt = time.delta_secs();
     match alien.mode {
         AlienMode::Wander => {
             let (tx, tz) = map::cell_to_world(alien.target.0, alien.target.1);
@@ -891,15 +679,16 @@ fn alien_ai(
             if to.length() < 0.3 {
                 // pick a random open neighbour
                 let (c, r) = alien.target;
-                let mut options = Vec::new();
+                let mut options = [(0, 0); 4];
+                let mut count = 0;
                 for (dc, dr) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                     if !map::is_wall(c + dc, r + dr) {
-                        options.push((c + dc, r + dr));
+                        options[count] = (c + dc, r + dr);
+                        count += 1;
                     }
                 }
-                if !options.is_empty() {
-                    let pick = (rng.next() as usize) % options.len();
-                    alien.target = options[pick];
+                if count > 0 {
+                    alien.target = options[(rng.next() as usize) % count];
                 }
             } else {
                 let dir = to.normalize();
@@ -909,23 +698,32 @@ fn alien_ai(
             }
         }
         AlienMode::Hunt => {
-            let to = Vec2::new(
-                p_t.translation.x - a_t.translation.x,
-                p_t.translation.z - a_t.translation.z,
-            );
-            if dist > 0.01 {
-                let dir = to.normalize();
-                move_actor(&mut a_t, dir, ALIEN_HUNT_SPEED, dt);
-                a_t.look_at(
-                    Vec3::new(p_t.translation.x, 0.0, p_t.translation.z),
-                    Vec3::Y,
-                );
+            let alien_xz = Vec2::new(a_t.translation.x, a_t.translation.z);
+            let goal = hunt_goal(alien_xz, Vec2::new(p_t.translation.x, p_t.translation.z));
+            let to = goal - alien_xz;
+            if to.length() > 0.01 {
+                move_actor(&mut a_t, to.normalize(), ALIEN_HUNT_SPEED, dt);
+                a_t.look_at(Vec3::new(goal.x, 0.0, goal.y), Vec3::Y);
             }
             if dist < ALIEN_CATCH_DIST {
-                commands.spawn(AudioPlayer::new(sounds.screech.clone()));
+                audio::play_sfx(&mut commands, &sounds.screech);
                 next.set(GameState::Caught);
             }
         }
+    }
+}
+
+/// Where a hunting alien should head: the next cell on the shortest grid path,
+/// or the player's exact position once they share a cell.
+fn hunt_goal(alien: Vec2, player: Vec2) -> Vec2 {
+    let (ac, ar) = map::world_to_cell(alien.x, alien.y);
+    let (pc, pr) = map::world_to_cell(player.x, player.y);
+    let step = map::next_step((ac, ar), (pc, pr));
+    if step == (pc, pr) {
+        player
+    } else {
+        let (gx, gz) = map::cell_to_world(step.0, step.1);
+        Vec2::new(gx, gz)
     }
 }
 
@@ -958,14 +756,15 @@ fn pickups(
         return;
     };
     for (e, t) in &cells {
-        let d = Vec2::new(t.translation.x - p_t.translation.x, t.translation.z - p_t.translation.z)
-            .length();
+        let d = Vec2::new(
+            t.translation.x - p_t.translation.x,
+            t.translation.z - p_t.translation.z,
+        )
+        .length();
         if d < CELL_PICKUP_DIST {
-            if let Ok(mut ec) = commands.get_entity(e) {
-                ec.despawn();
-            }
+            commands.entity(e).despawn();
             collected.0 += 1;
-            commands.spawn(AudioPlayer::new(sounds.chime.clone()));
+            audio::play_sfx(&mut commands, &sounds.chime);
         }
     }
 }
@@ -983,15 +782,19 @@ fn pod_check(
     };
 
     let powered = collected.0 >= CELLS_TO_WIN;
-    light.color = if powered {
+    let tint = if powered {
         Color::srgb(0.2, 1.0, 0.35)
     } else {
         Color::srgb(1.0, 0.15, 0.1)
     };
+    // Only touch the light when the state actually changed: writing it every
+    // frame re-extracts the light and marks it dirty for nothing.
+    if light.color != tint {
+        light.color = tint;
+    }
 
-    let d = p_t.translation.distance(pod_t.translation);
-    if powered && d < POD_RADIUS {
-        commands.spawn(AudioPlayer::new(sounds.win.clone()));
+    if powered && pod_distance(p_t.translation, pod_t.translation) < POD_RADIUS {
+        audio::play_sfx(&mut commands, &sounds.win);
         next.set(GameState::Escaped);
     }
 }
@@ -1013,24 +816,65 @@ fn ambience(
 
     pulse.0.tick(time.delta());
     if pulse.0.just_finished() && dist < 12.0 {
-        commands.spawn(AudioPlayer::new(sounds.heartbeat.clone()));
+        audio::play_sfx(&mut commands, &sounds.heartbeat);
         // closer = faster heartbeat
         let gap = 0.45 + (dist / 12.0).clamp(0.0, 1.0) * 1.3;
-        pulse.0.set_duration(std::time::Duration::from_secs_f32(gap));
+        pulse
+            .0
+            .set_duration(std::time::Duration::from_secs_f32(gap));
         pulse.0.reset();
     }
 
     // occasional skitter when it's near or watching you
     if dist < 14.0 && has_los(a_t.translation, p_t.translation) && rng.roll() < 0.004 {
-        commands.spawn(AudioPlayer::new(sounds.skitter.clone()));
+        audio::play_sfx(&mut commands, &sounds.skitter);
     }
 }
 
 // ------------------------------------------------------------------------- HUD
-fn hud_update(collected: Res<Collected>, mut q: Query<&mut Text, With<HudCells>>) {
+fn stamina_label(stamina: f32) -> String {
+    let level = ((stamina / STAMINA_MAX).clamp(0.0, 1.0) * 10.0).round() as usize;
+    format!("STAMINA [{}{}]", "|".repeat(level), ".".repeat(10 - level))
+}
+
+/// Consume stamina while sprinting. Exhaustion locks sprint until Shift is
+/// released, preventing a held key from rapidly toggling sprint at zero.
+fn update_stamina(player: &mut PlayerRoot, sprint_requested: bool, moving: bool, dt: f32) -> bool {
+    if !sprint_requested {
+        player.sprint_exhausted = false;
+    }
+
+    let sprinting = sprint_requested && moving && !player.sprint_exhausted && player.stamina > 0.0;
+    if sprinting {
+        player.stamina = (player.stamina - STAMINA_DRAIN_PER_SEC * dt).max(0.0);
+        if player.stamina == 0.0 {
+            player.sprint_exhausted = true;
+        }
+    } else {
+        player.stamina = (player.stamina + STAMINA_RECOVER_PER_SEC * dt).min(STAMINA_MAX);
+    }
+    sprinting
+}
+
+fn hud_update(
+    collected: Res<Collected>,
+    player_q: Query<&PlayerRoot>,
+    mut cells_q: Query<&mut Text, (With<HudCells>, Without<HudStamina>)>,
+    mut stamina_q: Query<(&mut Text, &mut HudStamina), (With<HudStamina>, Without<HudCells>)>,
+) {
     if collected.is_changed() {
-        for mut text in &mut q {
+        for mut text in &mut cells_q {
             text.0 = format!("CELLS {}/{}", collected.0, CELLS_TO_WIN);
+        }
+    }
+
+    if let Ok(player) = player_q.single() {
+        let level = ((player.stamina / STAMINA_MAX).clamp(0.0, 1.0) * 10.0).round() as u8;
+        for (mut text, mut hud) in &mut stamina_q {
+            if hud.displayed_level != level {
+                text.0 = stamina_label(player.stamina);
+                hud.displayed_level = level;
+            }
         }
     }
 }
@@ -1082,18 +926,24 @@ fn show_caught(mut commands: Commands) {
 fn show_escaped(mut commands: Commands) {
     end_screen(
         &mut commands,
-        &["YOU ESCAPED", "The pod detaches into the black. — ENTER to play again"],
+        &[
+            "YOU ESCAPED",
+            "The pod detaches into the black. — ENTER to play again",
+        ],
         Color::srgb(0.35, 1.0, 0.5),
         Color::srgba(0.0, 0.2, 0.08, 0.5),
     );
 }
 
+// Bevy injects system params, so this is an argument list only in appearance.
+#[allow(clippy::too_many_arguments)]
 fn restart_game(
     mut commands: Commands,
     kb: Res<ButtonInput<KeyCode>>,
     round: Query<Entity, Or<(With<Round>, With<Message>)>>,
     mesh_bank: Res<MeshBank>,
     mats: Res<MaterialBank>,
+    quality: Res<Quality>,
     mut collected: ResMut<Collected>,
     mut next: ResMut<NextState<GameState>>,
 ) {
@@ -1101,13 +951,228 @@ fn restart_game(
         return;
     }
     for e in &round {
-        if let Ok(mut ec) = commands.get_entity(e) {
-            ec.despawn();
-        }
+        commands.entity(e).despawn();
     }
     collected.0 = 0;
-    spawn_player(&mut commands);
+    spawn_player(&mut commands, &quality);
     spawn_alien(&mut commands, &mesh_bank, &mats);
     spawn_cells(&mut commands, &mesh_bank, &mats);
     next.set(GameState::Playing);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_player() -> PlayerRoot {
+        PlayerRoot {
+            yaw: 0.0,
+            pitch: 0.0,
+            bob: 0.0,
+            stamina: STAMINA_MAX,
+            sprint_exhausted: false,
+        }
+    }
+
+    #[test]
+    fn sprinting_drains_stamina_and_walking_recovers_it() {
+        let mut player = test_player();
+
+        assert!(update_stamina(&mut player, true, true, 2.0));
+        assert_eq!(player.stamina, STAMINA_MAX - 2.0);
+
+        assert!(!update_stamina(&mut player, false, true, 1.0));
+        assert_eq!(player.stamina, STAMINA_MAX - 0.5);
+
+        assert!(!update_stamina(&mut player, false, false, 10.0));
+        assert_eq!(
+            player.stamina, STAMINA_MAX,
+            "recovery is capped at max stamina"
+        );
+    }
+
+    #[test]
+    fn exhaustion_requires_releasing_sprint_before_sprinting_again() {
+        let mut player = test_player();
+        player.stamina = 0.1;
+
+        assert!(update_stamina(&mut player, true, true, 0.1));
+        assert_eq!(player.stamina, 0.0);
+        assert!(player.sprint_exhausted);
+
+        assert!(!update_stamina(&mut player, true, true, 1.0));
+        assert!(
+            player.stamina > 0.0,
+            "stamina recovers while sprint remains locked"
+        );
+        assert!(player.sprint_exhausted);
+
+        assert!(!update_stamina(&mut player, false, true, 0.0));
+        assert!(!player.sprint_exhausted);
+        assert!(update_stamina(&mut player, true, true, 0.0));
+    }
+
+    #[test]
+    fn stamina_does_not_drain_when_sprint_is_held_while_stationary() {
+        let mut player = test_player();
+        player.stamina = 2.0;
+
+        assert!(!update_stamina(&mut player, true, false, 1.0));
+        assert_eq!(player.stamina, 2.0 + STAMINA_RECOVER_PER_SEC);
+    }
+
+    #[test]
+    fn stamina_hud_rounds_to_ten_readable_segments() {
+        assert_eq!(stamina_label(STAMINA_MAX), "STAMINA [||||||||||]");
+        assert_eq!(stamina_label(STAMINA_MAX / 2.0), "STAMINA [|||||.....]");
+        assert_eq!(stamina_label(0.0), "STAMINA [..........]");
+    }
+
+    #[test]
+    fn the_map_has_exactly_the_cells_needed_to_win() {
+        assert_eq!(
+            map::find_all('C').len(),
+            CELLS_TO_WIN as usize,
+            "the win condition and the number of power cells disagree"
+        );
+    }
+
+    #[test]
+    fn the_pod_can_actually_be_reached() {
+        // Regression: the beacon light hovers 2.2 m above the floor, and a 3D
+        // distance to it could never be smaller than POD_RADIUS, so the pod
+        // could not be won. Distance is horizontal.
+        let pod = Vec3::new(0.0, 2.2, 0.0);
+        assert!(pod_distance(Vec3::ZERO, pod) < POD_RADIUS);
+        assert!(pod_distance(Vec3::new(POD_RADIUS * 0.8, 0.0, 0.0), pod) < POD_RADIUS);
+        assert!(pod_distance(Vec3::new(POD_RADIUS * 1.5, 0.0, 0.0), pod) > POD_RADIUS);
+    }
+
+    #[test]
+    fn player_start_is_not_inside_a_wall() {
+        let (c, r) = map::find_all('S')[0];
+        let (x, z) = map::cell_to_world(c, r);
+        assert!(!blocked(x, z), "the player spawns inside geometry");
+    }
+
+    #[test]
+    fn alien_start_is_not_inside_a_wall() {
+        let (c, r) = map::find_all('A')[0];
+        let (x, z) = map::cell_to_world(c, r);
+        assert!(!blocked(x, z), "the alien spawns inside geometry");
+    }
+
+    #[test]
+    fn hunt_gives_up_when_it_loses_the_player() {
+        let mut a = Alien {
+            mode: AlienMode::Hunt,
+            target: (0, 0),
+            lost_for: 0.0,
+        };
+        track_player(&mut a, 5.0, false, ALIEN_LOSE_TRACK_SECS + 0.1);
+        assert_eq!(a.mode, AlienMode::Wander);
+    }
+
+    #[test]
+    fn hunt_starts_only_with_sight() {
+        let mut a = Alien {
+            mode: AlienMode::Wander,
+            target: (0, 0),
+            lost_for: 0.0,
+        };
+        track_player(&mut a, 5.0, false, 0.016);
+        assert_eq!(a.mode, AlienMode::Wander, "heard, not seen");
+        track_player(&mut a, ALIEN_SIGHT + 1.0, true, 0.016);
+        assert_eq!(a.mode, AlienMode::Wander, "too far away");
+        track_player(&mut a, ALIEN_SIGHT - 1.0, true, 0.016);
+        assert_eq!(a.mode, AlienMode::Hunt);
+    }
+
+    // Drive a hunting alien from every open cell toward a stationary player,
+    // using the real steering and movement code, and require it to arrive.
+    #[test]
+    fn hunting_alien_reaches_fixed_player_positions_from_every_cell() {
+        let open: Vec<(i32, i32)> = (0..map::H)
+            .flat_map(|r| (0..map::W).map(move |c| (c, r)))
+            .filter(|&(c, r)| !map::is_wall(c, r))
+            .collect();
+        let players = [
+            map::find_all('S')[0],
+            map::find_all('E')[0],
+            map::find_all('C')[0],
+        ];
+        let mut stuck = Vec::new();
+        for &a in &open {
+            for &p in &players {
+                if a == p {
+                    continue;
+                }
+                let (ax, az) = map::cell_to_world(a.0, a.1);
+                let (px, pz) = map::cell_to_world(p.0, p.1);
+                let player = Vec2::new(px, pz);
+                let mut t = Transform::from_xyz(ax, 0.0, az);
+                let mut arrived = false;
+                for _ in 0..3600 {
+                    let pos = Vec2::new(t.translation.x, t.translation.z);
+                    if pos.distance(player) < ALIEN_CATCH_DIST {
+                        arrived = true;
+                        break;
+                    }
+                    let to = hunt_goal(pos, player) - pos;
+                    if to.length() > 0.01 {
+                        move_actor(&mut t, to.normalize(), ALIEN_HUNT_SPEED, 1.0 / 60.0);
+                    }
+                }
+                if !arrived {
+                    stuck.push((a, p));
+                }
+            }
+        }
+        assert!(
+            stuck.is_empty(),
+            "{} hunts stalled, e.g. {:?}",
+            stuck.len(),
+            &stuck[..stuck.len().min(5)]
+        );
+    }
+
+    #[test]
+    fn hunt_persists_for_ten_seconds_without_sight() {
+        let mut a = Alien {
+            mode: AlienMode::Hunt,
+            target: (0, 0),
+            lost_for: 0.0,
+        };
+        let dt = 1.0 / 60.0;
+        let frames = (ALIEN_LOSE_TRACK_SECS / dt) as usize;
+        for _ in 0..frames - 60 {
+            track_player(&mut a, 5.0, false, dt);
+        }
+        assert_eq!(a.mode, AlienMode::Hunt, "gave up before 10 s");
+        track_player(&mut a, 5.0, true, dt);
+        assert_eq!(a.lost_for, 0.0, "regaining sight resets the timer");
+        for _ in 0..frames + 60 {
+            track_player(&mut a, 5.0, false, dt);
+        }
+        assert_eq!(a.mode, AlienMode::Wander, "still hunting after 10 s");
+    }
+
+    #[test]
+    fn alien_can_walk_to_the_player() {
+        let mut cur = map::find_all('A')[0];
+        let target = map::find_all('S')[0];
+        for _ in 0..200 {
+            if cur == target {
+                return;
+            }
+            let next = map::next_step(cur, target);
+            let d = (next.0 - cur.0).abs() + (next.1 - cur.1).abs();
+            assert!(
+                d <= 1 && !map::is_wall(next.0, next.1),
+                "bad step {cur:?} -> {next:?}"
+            );
+            cur = next;
+        }
+        panic!("alien never reached spawn; stopped at {cur:?}");
+    }
 }
