@@ -17,7 +17,8 @@ enough power. If the alien catches you, it's over.
 
 The alien wanders the ship, but if it gets line of sight on you within ~14 m
 it will hunt. It keeps chasing for 10 seconds after losing sight of you, so
-breaking line of sight buys you time, not safety. Sprint if you have to.
+breaking line of sight buys you time, not safety. It gives up for good if you
+get more than ~18 m away. Sprint if you have to.
 Listen: your heartbeat gets faster as it closes in, and you'll hear it skitter
 when it's close.
 
@@ -27,7 +28,7 @@ when it's close.
 |---|---|
 | Mouse | Look (click the window to capture the cursor) |
 | W / A / S / D | Move |
-| Shift | Sprint (5-second stamina reserve; release to recover after exhaustion) |
+| Shift | Sprint (5-second stamina reserve; after exhaustion you can't sprint until about 20% has recovered) |
 | Enter | Restart after caught / escaped |
 | Esc | Release the cursor |
 
@@ -47,20 +48,24 @@ Wayland equivalents; see <https://bevyengine.org/learn/quick-start/getting-start
 The flashlight casts a real-time shadow map, which is the expensive part on
 integrated graphics. Three presets trade image quality for frame time:
 
-| Preset | MSAA | Flashlight shadows |
-|---|---|---|
-| `low` | off | off |
-| `medium` (default) | off | 1024² |
-| `high` | 4x | 2048² |
+| Preset | Window | MSAA | Flashlight shadows |
+|---|---:|---|---|
+| `low` (default) | 960×540 | off | off |
+| `medium` | 1280×720 | off | 1024² |
+| `high` | 1280×720 | 4x | 2048² |
 
 Pick one at launch:
 
 ```bash
-DERELICT_QUALITY=low cargo run --release
+DERELICT_QUALITY=medium cargo run --release
 ```
 
-Two more environment variables help when measuring:
+`potato` is an alias for `low` and `ultra` for `high`. An unrecognized value
+logs a warning and falls back to `low`.
 
+Environment variables:
+
+- `DERELICT_QUALITY=low|medium|high` selects a preset; low is the default.
 - `DERELICT_STATS=1` logs FPS and frame time once a second.
 - `DERELICT_RUN_SECS=<n>` exits after n seconds, so a benchmark run can be
   scripted.
@@ -87,8 +92,8 @@ Two more environment variables help when measuring:
 - **HUD** — Bevy UI text; the cell counter is only rebuilt when the count
   changes, and the stamina bar only updates when its 10% display level changes.
 - **Sprint stamina** — sprinting drains a five-second reserve; it recovers while
-  walking or standing still. Exhaustion requires releasing Shift before sprinting
-  is available again.
+  walking or standing still. After exhaustion, sprint stays locked until stamina
+  has recovered to 20% of the reserve.
 
 ## Tests
 

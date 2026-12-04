@@ -1,4 +1,6 @@
 //! Quality presets, selectable at launch with DERELICT_QUALITY=low|medium|high.
+//! The low preset is the default for integrated GPUs and also reduces window
+//! resolution; set DERELICT_QUALITY=medium or high for a larger window.
 //!
 //! The game is a corridor shooter with a real-time shadow-casting flashlight,
 //! which is the expensive part on integrated GPUs. Rather than pick one
@@ -11,11 +13,10 @@ use bevy::render::view::Msaa;
 
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Quality {
-    /// Integrated GPUs: no MSAA, flashlight still lights the scene but does not
-    /// cast shadows.
-    Low,
-    /// Default: no MSAA, but the flashlight casts shadows at half resolution.
+    /// Integrated GPUs: no MSAA, no flashlight shadows, and a smaller window.
     #[default]
+    Low,
+    /// No MSAA; flashlight shadows at half resolution.
     Medium,
     /// Dedicated GPUs: 4x MSAA and full-resolution shadows.
     High,
@@ -23,15 +24,26 @@ pub enum Quality {
 
 impl Quality {
     pub fn from_env() -> Self {
-        Self::from_name(&std::env::var("DERELICT_QUALITY").unwrap_or_default())
+        let name = std::env::var("DERELICT_QUALITY").unwrap_or_default();
+        if !name.trim().is_empty() && Self::parse(&name).is_none() {
+            warn!("unknown DERELICT_QUALITY {name:?}; using low (try low, medium or high)");
+        }
+        Self::from_name(&name)
     }
 
-    pub fn from_name(name: &str) -> Self {
+    /// Recognized preset name or alias, or `None` for anything else.
+    fn parse(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
-            "low" | "potato" => Self::Low,
-            "high" | "ultra" => Self::High,
-            _ => Self::Medium,
+            "low" | "potato" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" | "ultra" => Some(Self::High),
+            _ => None,
         }
+    }
+
+    /// Like [`Self::parse`], falling back to the default preset.
+    pub fn from_name(name: &str) -> Self {
+        Self::parse(name).unwrap_or_default()
     }
 
     pub fn name(self) -> &'static str {
@@ -39,6 +51,13 @@ impl Quality {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+        }
+    }
+
+    pub fn window_size(self) -> (u32, u32) {
+        match self {
+            Self::Low => (960, 540),
+            Self::Medium | Self::High => (1280, 720),
         }
     }
 
@@ -74,12 +93,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_round_trip_and_default_to_medium() {
+    fn names_round_trip_and_default_to_low() {
         assert_eq!(Quality::from_name("low"), Quality::Low);
         assert_eq!(Quality::from_name(" LOW "), Quality::Low);
         assert_eq!(Quality::from_name("high"), Quality::High);
-        assert_eq!(Quality::from_name(""), Quality::Medium);
-        assert_eq!(Quality::from_name("nonsense"), Quality::Medium);
+        assert_eq!(Quality::from_name(""), Quality::Low);
+        assert_eq!(Quality::from_name("nonsense"), Quality::Low);
         for q in [Quality::Low, Quality::Medium, Quality::High] {
             assert_eq!(Quality::from_name(q.name()), q);
         }
@@ -87,6 +106,8 @@ mod tests {
 
     #[test]
     fn quality_costs_are_ordered() {
+        assert_eq!(Quality::Low.window_size(), (960, 540));
+        assert_eq!(Quality::Medium.window_size(), (1280, 720));
         assert_eq!(Quality::Low.shadow_map_size(), 512);
         assert!(Quality::Low.shadow_map_size() < Quality::Medium.shadow_map_size());
         assert!(Quality::Medium.shadow_map_size() < Quality::High.shadow_map_size());

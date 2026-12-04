@@ -30,6 +30,9 @@ const SPRINT_SPEED: f32 = 6.5;
 const STAMINA_MAX: f32 = 5.0;
 const STAMINA_DRAIN_PER_SEC: f32 = 1.0;
 const STAMINA_RECOVER_PER_SEC: f32 = 1.5;
+/// Share of `STAMINA_MAX` that must be recovered before sprint unlocks again
+/// after exhaustion.
+const SPRINT_RESUME_FRACTION: f32 = 0.2;
 const PLAYER_RADIUS: f32 = 0.45;
 const MOUSE_SENS: f32 = 0.0022;
 
@@ -207,7 +210,7 @@ fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "DERELICT".into(),
-                resolution: (1280u32, 720u32).into(),
+                resolution: quality.window_size().into(),
                 ..default()
             }),
             ..default()
@@ -222,7 +225,8 @@ fn main() {
                 player_look,
                 player_move,
                 flashlight_flicker,
-                alien_ai,
+                // pod_check runs first so alien_ai can see a pending escape.
+                alien_ai.after(pod_check),
                 rotate_cells,
                 pickups,
                 pod_check,
@@ -608,7 +612,10 @@ fn player_move(
         if !blocked(root_t.translation.x, p.z + step.z) {
             root_t.translation.z += step.z;
         }
-        player.bob += speed * dt;
+        // Only bob when we actually moved, not while pushing against a wall.
+        if root_t.translation != p {
+            player.bob += speed * dt;
+        }
     }
 
     // subtle head-bob while moving
@@ -705,7 +712,9 @@ fn alien_ai(
                 move_actor(&mut a_t, to.normalize(), ALIEN_HUNT_SPEED, dt);
                 a_t.look_at(Vec3::new(goal.x, 0.0, goal.y), Vec3::Y);
             }
-            if dist < ALIEN_CATCH_DIST {
+            // Escaping wins over being caught on the same frame.
+            let escaping = matches!(*next, NextState::Pending(GameState::Escaped));
+            if dist < ALIEN_CATCH_DIST && !escaping {
                 audio::play_sfx(&mut commands, &sounds.screech);
                 next.set(GameState::Caught);
             }
@@ -837,13 +846,10 @@ fn stamina_label(stamina: f32) -> String {
     format!("STAMINA [{}{}]", "|".repeat(level), ".".repeat(10 - level))
 }
 
-/// Consume stamina while sprinting. Exhaustion locks sprint until Shift is
-/// released, preventing a held key from rapidly toggling sprint at zero.
+/// Consume stamina while sprinting. Exhaustion locks sprint until stamina has
+/// recovered to `SPRINT_RESUME_FRACTION`, so tapping Shift at zero cannot
+/// restart it.
 fn update_stamina(player: &mut PlayerRoot, sprint_requested: bool, moving: bool, dt: f32) -> bool {
-    if !sprint_requested {
-        player.sprint_exhausted = false;
-    }
-
     let sprinting = sprint_requested && moving && !player.sprint_exhausted && player.stamina > 0.0;
     if sprinting {
         player.stamina = (player.stamina - STAMINA_DRAIN_PER_SEC * dt).max(0.0);
@@ -852,6 +858,9 @@ fn update_stamina(player: &mut PlayerRoot, sprint_requested: bool, moving: bool,
         }
     } else {
         player.stamina = (player.stamina + STAMINA_RECOVER_PER_SEC * dt).min(STAMINA_MAX);
+        if player.stamina >= STAMINA_MAX * SPRINT_RESUME_FRACTION {
+            player.sprint_exhausted = false;
+        }
     }
     sprinting
 }
@@ -992,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn exhaustion_requires_releasing_sprint_before_sprinting_again() {
+    fn exhaustion_locks_sprint_until_stamina_recovers_to_threshold() {
         let mut player = test_player();
         player.stamina = 0.1;
 
@@ -1000,14 +1009,15 @@ mod tests {
         assert_eq!(player.stamina, 0.0);
         assert!(player.sprint_exhausted);
 
-        assert!(!update_stamina(&mut player, true, true, 1.0));
-        assert!(
-            player.stamina > 0.0,
-            "stamina recovers while sprint remains locked"
-        );
+        // Tapping Shift (releasing, then pressing again) must not unlock sprint.
+        assert!(!update_stamina(&mut player, false, true, 0.1));
+        assert!(player.sprint_exhausted, "release alone does not unlock");
+        assert!(!update_stamina(&mut player, true, true, 0.1));
         assert!(player.sprint_exhausted);
 
-        assert!(!update_stamina(&mut player, false, true, 0.0));
+        // Recover past 20% of max (1.0 of 5.0) and sprint is available again.
+        assert!(!update_stamina(&mut player, false, true, 1.0));
+        assert!(player.stamina >= STAMINA_MAX * SPRINT_RESUME_FRACTION);
         assert!(!player.sprint_exhausted);
         assert!(update_stamina(&mut player, true, true, 0.0));
     }
