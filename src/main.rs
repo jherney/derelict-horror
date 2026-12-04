@@ -80,8 +80,26 @@ fn pod_distance(player: Vec3, pod: Vec3) -> f32 {
 enum GameState {
     #[default]
     Playing,
+    /// Esc pressed: the world is frozen and the cursor is free.
+    Paused,
     Caught,
     Escaped,
+}
+
+/// What Esc does in each state.
+#[derive(Debug, PartialEq, Eq)]
+enum EscapeAction {
+    Pause,
+    Resume,
+    ReleaseCursor,
+}
+
+fn escape_action(state: &GameState) -> EscapeAction {
+    match state {
+        GameState::Playing => EscapeAction::Pause,
+        GameState::Paused => EscapeAction::Resume,
+        GameState::Caught | GameState::Escaped => EscapeAction::ReleaseCursor,
+    }
 }
 
 // ------------------------------------------------------------------ components
@@ -235,11 +253,16 @@ fn main() {
             )
                 .run_if(in_state(GameState::Playing)),
         )
-        .add_systems(Update, (grab_cursor_on_click, release_cursor_on_escape))
         .add_systems(
             Update,
-            restart_game.run_if(not(in_state(GameState::Playing))),
+            (grab_cursor_on_click, handle_escape, resume_on_click),
         )
+        .add_systems(
+            Update,
+            restart_game.run_if(in_state(GameState::Caught).or_else(in_state(GameState::Escaped))),
+        )
+        .add_systems(OnEnter(GameState::Paused), show_paused)
+        .add_systems(OnExit(GameState::Paused), clear_messages)
         .add_systems(OnEnter(GameState::Caught), show_caught)
         .add_systems(OnEnter(GameState::Escaped), show_escaped)
         .run();
@@ -538,15 +561,49 @@ fn grab_cursor_on_click(
     }
 }
 
-fn release_cursor_on_escape(
+fn set_cursor_grabbed(cursors: &mut Query<&mut CursorOptions, With<PrimaryWindow>>, grabbed: bool) {
+    if let Ok(mut c) = cursors.single_mut() {
+        c.grab_mode = if grabbed {
+            CursorGrabMode::Confined
+        } else {
+            CursorGrabMode::None
+        };
+        c.visible = !grabbed;
+    }
+}
+
+/// Esc pauses (and frees the cursor) mid-round, resumes from the pause screen,
+/// and just frees the cursor on the end screens.
+fn handle_escape(
     kb: Res<ButtonInput<KeyCode>>,
+    state: Res<State<GameState>>,
+    mut next: ResMut<NextState<GameState>>,
     mut cursors: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
-    if kb.just_pressed(KeyCode::Escape) {
-        if let Ok(mut c) = cursors.single_mut() {
-            c.grab_mode = CursorGrabMode::None;
-            c.visible = true;
+    if !kb.just_pressed(KeyCode::Escape) {
+        return;
+    }
+    match escape_action(state.get()) {
+        EscapeAction::Pause => {
+            next.set(GameState::Paused);
+            set_cursor_grabbed(&mut cursors, false);
         }
+        EscapeAction::Resume => {
+            next.set(GameState::Playing);
+            set_cursor_grabbed(&mut cursors, true);
+        }
+        EscapeAction::ReleaseCursor => set_cursor_grabbed(&mut cursors, false),
+    }
+}
+
+/// Clicking the pause screen resumes; grab_cursor_on_click recaptures the cursor.
+fn resume_on_click(
+    mouse: Res<ButtonInput<MouseButton>>,
+    state: Res<State<GameState>>,
+    mut next: ResMut<NextState<GameState>>,
+) {
+    if mouse.just_pressed(MouseButton::Left) && *state.get() == GameState::Paused {
+        next.set(GameState::Playing);
     }
 }
 
@@ -958,6 +1015,21 @@ fn show_escaped(mut commands: Commands) {
     );
 }
 
+fn show_paused(mut commands: Commands) {
+    end_screen(
+        &mut commands,
+        &["PAUSED", "ESC or click to resume"],
+        Color::srgb(0.8, 0.85, 0.9),
+        Color::srgba(0.0, 0.0, 0.0, 0.6),
+    );
+}
+
+fn clear_messages(mut commands: Commands, messages: Query<Entity, With<Message>>) {
+    for e in &messages {
+        commands.entity(e).despawn();
+    }
+}
+
 // Bevy injects system params, so this is an argument list only in appearance.
 #[allow(clippy::too_many_arguments)]
 fn restart_game(
@@ -986,6 +1058,20 @@ fn restart_game(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_pauses_resumes_and_frees_the_cursor_on_end_screens() {
+        assert_eq!(escape_action(&GameState::Playing), EscapeAction::Pause);
+        assert_eq!(escape_action(&GameState::Paused), EscapeAction::Resume);
+        assert_eq!(
+            escape_action(&GameState::Caught),
+            EscapeAction::ReleaseCursor
+        );
+        assert_eq!(
+            escape_action(&GameState::Escaped),
+            EscapeAction::ReleaseCursor
+        );
+    }
 
     #[test]
     fn move_actor_reports_when_wedged_against_a_wall() {
