@@ -40,8 +40,8 @@ cargo run
 
 First build compiles the whole Bevy engine from source — expect a few
 minutes. On Linux you may need the usual Bevy system deps first
-(`libasound2-dev libudev-dev libx11-dev libwayland-dev xorg-dev` or the
-Wayland equivalents; see <https://bevyengine.org/learn/quick-start/getting-started/setup/>).
+(Debian/Ubuntu: `libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev`;
+Fedora: `alsa-lib-devel systemd-devel wayland-devel libxkbcommon-devel`; see <https://bevyengine.org/learn/quick-start/getting-started/setup/>).
 
 ## Performance
 
