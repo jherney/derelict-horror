@@ -249,6 +249,8 @@ mod tests {
             Indices::U32(i) => i,
             other => panic!("unexpected index format: {other:?}"),
         };
+        // `as_chunks` needs a newer Rust than we want to require.
+        #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
         for tri in indices.chunks_exact(3) {
             let a = Vec3::from(positions[tri[0] as usize]);
             let b = Vec3::from(positions[tri[1] as usize]);
