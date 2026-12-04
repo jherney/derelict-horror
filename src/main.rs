@@ -553,12 +553,20 @@ fn release_cursor_on_escape(
 // ---------------------------------------------------------------------- player
 fn player_look(
     motion: Res<AccumulatedMouseMotion>,
+    cursors: Query<&CursorOptions, With<PrimaryWindow>>,
     mut root_q: Query<(&mut PlayerRoot, &mut Transform), Without<Camera3d>>,
     mut cam_q: Query<&mut Transform, (With<Camera3d>, Without<PlayerRoot>)>,
 ) {
     let Ok((mut player, mut root_t)) = root_q.single_mut() else {
         return;
     };
+    // Only look around while the cursor is grabbed (Esc releases it).
+    if cursors
+        .single()
+        .is_ok_and(|c| c.grab_mode == CursorGrabMode::None)
+    {
+        return;
+    }
     let d = motion.delta;
     player.yaw -= d.x * MOUSE_SENS;
     player.pitch = (player.pitch - d.y * MOUSE_SENS).clamp(-1.45, 1.45);
@@ -699,7 +707,10 @@ fn alien_ai(
                 }
             } else {
                 let dir = to.normalize();
-                move_actor(&mut a_t, dir, ALIEN_WANDER_SPEED, dt);
+                if !move_actor(&mut a_t, dir, ALIEN_WANDER_SPEED, dt) {
+                    // Wedged against a wall: re-aim from the current cell.
+                    alien.target = map::world_to_cell(a_t.translation.x, a_t.translation.z);
+                }
                 let ahead = Vec3::new(a_t.translation.x + dir.x, 0.0, a_t.translation.z + dir.y);
                 a_t.look_at(ahead, Vec3::Y);
             }
@@ -736,20 +747,23 @@ fn hunt_goal(alien: Vec2, player: Vec2) -> Vec2 {
     }
 }
 
-fn move_actor(t: &mut Transform, dir: Vec2, speed: f32, dt: f32) {
+/// Moves with axis-separated wall sliding. Returns whether it moved at all.
+fn move_actor(t: &mut Transform, dir: Vec2, speed: f32, dt: f32) -> bool {
     let step = dir * speed * dt;
+    let before = t.translation;
     if !blocked(t.translation.x + step.x, t.translation.z) {
         t.translation.x += step.x;
     }
     if !blocked(t.translation.x, t.translation.z + step.y) {
         t.translation.z += step.y;
     }
+    t.translation != before
 }
 
 // -------------------------------------------------------------------- pickups
 fn rotate_cells(time: Res<Time>, mut q: Query<&mut Transform, With<CellPickup>>) {
     for mut t in &mut q {
-        t.rotate_y(1.2 * time.delta_secs());
+        t.rotate_y(1.2 * time.delta_secs().min(MAX_STEP));
         t.translation.y = 0.9 + (time.elapsed_secs() * 2.0 + t.translation.x).sin() * 0.1;
     }
 }
@@ -972,6 +986,24 @@ fn restart_game(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_actor_reports_when_wedged_against_a_wall() {
+        // Find an open cell with a wall to its east, stand at its centre and push east.
+        let (c, r) = (1..40)
+            .flat_map(|c| (1..40).map(move |r| (c, r)))
+            .find(|&(c, r)| !map::is_wall(c, r) && map::is_wall(c + 1, r))
+            .expect("map has an open cell next to a wall");
+        let (x, z) = map::cell_to_world(c, r);
+        let mut t = Transform::from_xyz(x, 0.0, z);
+        // Large step: the east move is rejected and there is no z motion.
+        assert!(!move_actor(&mut t, Vec2::X, 1.0, 10.0));
+        // Pushing the other way into open space does move.
+        let open_west = !map::is_wall(c - 1, r);
+        if open_west {
+            assert!(move_actor(&mut t, -Vec2::X, 1.0, 0.1));
+        }
+    }
 
     fn test_player() -> PlayerRoot {
         PlayerRoot {
