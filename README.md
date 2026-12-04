@@ -30,7 +30,7 @@ when it's close.
 | W / A / S / D | Move |
 | Shift | Sprint (5-second stamina reserve; after exhaustion you can't sprint until about 20% has recovered) |
 | Enter | Restart after caught / escaped |
-| Esc | Release the cursor |
+| Esc | Pause and free the cursor; press Esc or click to resume |
 
 ## Run it
 
