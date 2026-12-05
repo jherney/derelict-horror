@@ -26,6 +26,11 @@ pub struct MaterialBank {
     pub alien_eye: Handle<StandardMaterial>,
     pub cell: Handle<StandardMaterial>,
     pub pod: Handle<StandardMaterial>,
+    pub battery: Handle<StandardMaterial>,
+    pub can: Handle<StandardMaterial>,
+    pub keycard: Handle<StandardMaterial>,
+    pub door: Handle<StandardMaterial>,
+    pub locker: Handle<StandardMaterial>,
 }
 
 /// Grimy metal panels: xorshift noise plus seam lines, written straight into an
@@ -184,6 +189,34 @@ pub fn build(
             base_color: Color::srgb(0.35, 0.4, 0.45),
             metallic: 0.7,
             perceptual_roughness: 0.4,
+            ..default()
+        }),
+        battery: materials.add(StandardMaterial {
+            base_color: Color::srgb(0.9, 0.85, 0.2),
+            emissive: LinearRgba::new(4.0, 3.5, 0.3, 1.0),
+            ..default()
+        }),
+        can: materials.add(StandardMaterial {
+            base_color: Color::srgb(0.55, 0.57, 0.6),
+            metallic: 0.8,
+            perceptual_roughness: 0.35,
+            ..default()
+        }),
+        keycard: materials.add(StandardMaterial {
+            base_color: Color::srgb(0.95, 0.2, 0.55),
+            emissive: LinearRgba::new(5.0, 0.3, 2.0, 1.0),
+            ..default()
+        }),
+        door: materials.add(StandardMaterial {
+            base_color: Color::srgba(0.9, 0.1, 0.1, 0.35),
+            emissive: LinearRgba::new(1.6, 0.05, 0.05, 1.0),
+            alpha_mode: AlphaMode::Blend,
+            ..default()
+        }),
+        locker: materials.add(StandardMaterial {
+            base_color: Color::srgb(0.22, 0.3, 0.28),
+            metallic: 0.5,
+            perceptual_roughness: 0.55,
             ..default()
         }),
     };

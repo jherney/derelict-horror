@@ -16,18 +16,22 @@ pub const W: i32 = 15;
 pub const H: i32 = 13;
 pub const WALL_H: f32 = 3.0;
 
+/// Tiles: `#` wall, `.` floor, `S` player start, `A` alien start, `C` power cell,
+/// `E` escape pod, `B` flashlight battery, `T` throwable can, `L` locker (hiding
+/// spot), `K` keycard, `D` security door. Everything except `#` is floor; the
+/// door is only solid to the player, and only until the keycard is picked up.
 pub const CELLS: &[&str] = &[
     "###############",
     "#S....#...C...#",
     "#.###.#.#####.#",
-    "#...#.#...#...#",
+    "#T..#L#..L#.B.#",
     "###.#.###.#.###",
-    "#...#.....#.#.#",
+    "#...#..B.T#.#T#",
     "#.#######.#...#",
     "#C.#......#####",
-    "#..#.A#.#...C.#",
-    "##.#.##.###...#",
-    "#..#....####..#",
+    "#..#.A#.#.D.C.#",
+    "##.#.##L###...#",
+    "#LB#..K.####..#",
     "#.#####.####.E#",
     "###############",
 ];
@@ -124,6 +128,12 @@ pub fn is_wall(c: i32, r: i32) -> bool {
         return true;
     }
     GRID[idx(c, r)] == b'#'
+}
+
+/// True when the world position lies in a security-door cell.
+pub fn is_door_at_world(x: f32, z: f32) -> bool {
+    let (c, r) = world_to_cell(x, z);
+    cell(c, r) == 'D'
 }
 
 pub fn world_to_cell(x: f32, z: f32) -> (i32, i32) {
@@ -269,12 +279,9 @@ mod tests {
     use super::*;
 
     fn open_cells() -> Vec<(i32, i32)> {
-        find_all('.')
-            .into_iter()
-            .chain(find_all('S'))
-            .chain(find_all('A'))
-            .chain(find_all('C'))
-            .chain(find_all('E'))
+        (0..H)
+            .flat_map(|r| (0..W).map(move |c| (c, r)))
+            .filter(|&(c, r)| !is_wall(c, r))
             .collect()
     }
 
@@ -285,7 +292,7 @@ mod tests {
             assert_eq!(row.len(), W as usize, "row {r} is {} chars", row.len());
             assert!(
                 row.bytes()
-                    .all(|b| b == b'#' || b == b'.' || b"SACE".contains(&b)),
+                    .all(|b| b == b'#' || b == b'.' || b"SACEBTLKD".contains(&b)),
                 "row {r} contains an unknown tile"
             );
         }
@@ -305,6 +312,57 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Cells reachable from the player's start when security doors count as
+    /// solid, i.e. everything the player can touch before finding the keycard.
+    fn reachable_without_keycard() -> Vec<(i32, i32)> {
+        let start = find_all('S')[0];
+        let mut seen = vec![start];
+        let mut queue = VecDeque::from([start]);
+        while let Some((c, r)) = queue.pop_front() {
+            for (dc, dr) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let n = (c + dc, r + dr);
+                if is_wall(n.0, n.1) || cell(n.0, n.1) == 'D' || seen.contains(&n) {
+                    continue;
+                }
+                seen.push(n);
+                queue.push_back(n);
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn the_keycard_is_reachable_but_the_pod_wing_is_locked() {
+        let open = reachable_without_keycard();
+        assert!(!find_all('D').is_empty(), "map has no security door");
+        for key in find_all('K') {
+            assert!(open.contains(&key), "keycard {key:?} is behind the door");
+        }
+        for pod in find_all('E') {
+            assert!(!open.contains(&pod), "the pod is reachable without a keycard");
+        }
+        // The door must hide at least one power cell, or it gates nothing but the pod.
+        assert!(find_all('C').iter().any(|c| !open.contains(c)));
+        // Everything outside the door wing holds enough to be worth the trip.
+        assert!(find_all('C').iter().filter(|c| open.contains(c)).count() >= 1);
+    }
+
+    #[test]
+    fn every_pickup_and_locker_sits_on_open_floor_with_a_wall_for_lockers() {
+        for ch in ['B', 'T', 'K'] {
+            assert!(!find_all(ch).is_empty(), "map has no '{ch}' tile");
+        }
+        let lockers = find_all('L');
+        assert!(lockers.len() >= 3, "too few hiding spots");
+        for (c, r) in lockers {
+            let walls = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .iter()
+                .filter(|&&(dc, dr)| is_wall(c + dc, r + dr))
+                .count();
+            assert!(walls >= 1, "locker at {:?} has no wall to stand against", (c, r));
         }
     }
 

@@ -11,9 +11,16 @@ written out as raw PCM WAV at startup.
 
 ## Objective
 
-Collect all 3 power cells scattered through the corridors (they glow cyan),
-then reach the escape pod. The pod beacon turns green once the ship has
-enough power. If the alien catches you, it's over.
+Find the magenta keycard to unlock the red security door, collect all 3 power
+cells (they glow cyan; one is behind the door), then reach the escape pod. The
+pod beacon turns green once the ship has enough power. If the alien catches
+you, it's over. Your best escape time is saved to
+`$XDG_DATA_HOME/derelict/best_time` (default `~/.local/share/derelict/`).
+
+Your flashlight battery drains (about 2 minutes), so grab the yellow
+batteries. Noise matters: sprinting is loud, sneaking is silent, and the alien
+investigates what it hears. Throw a can (green-grey) to lure it away, and hide
+in a locker when it's close.
 
 The alien wanders the ship, but if it gets line of sight on you within ~14 m
 it will hunt. It keeps chasing for 10 seconds after losing sight of you, so
@@ -29,7 +36,11 @@ when it's close.
 | Mouse | Look (click the window to capture the cursor) |
 | W / A / S / D | Move |
 | Shift | Sprint (5-second stamina reserve; after exhaustion you can't sprint until about 20% has recovered) |
-| Enter | Restart after caught / escaped |
+| Ctrl | Sneak (slower, silent) |
+| F | Toggle flashlight |
+| Q | Throw a can to make noise |
+| E | Hide in / leave a locker |
+| Enter | Start from the title menu; restart after caught / escaped |
 | Esc | Pause and free the cursor; press Esc or click to resume |
 
 ## Run it
@@ -106,7 +117,7 @@ levels, and the win condition.
 
 - [ ] Multiple maps / procedurally generated layouts
 - [ ] Alien limb animation and a proper model silhouette
-- [ ] Hiding mechanics (lockers, vents)
+- [x] Hiding mechanics (lockers; vents still to do)
 - [x] Stamina for sprinting
 - [ ] Footstep sounds (yours and its), positional audio tuning
 - [ ] WASM browser build

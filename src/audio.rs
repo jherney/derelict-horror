@@ -116,6 +116,54 @@ pub fn win_jingle(vol: f32) -> Vec<i16> {
     out
 }
 
+/// Metallic clank of a thrown can: a noise click over three decaying partials.
+pub fn clank(vol: f32) -> Vec<i16> {
+    let n = (SAMPLE_RATE as f32 * 0.5) as usize;
+    let mut out = Vec::with_capacity(n);
+    let mut rng = noise_state(0xCA11);
+    let tau = 2.0 * std::f32::consts::PI;
+    for i in 0..n {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let ring = (tau * 520.0 * t).sin() * (-t * 9.0).exp()
+            + 0.6 * (tau * 1130.0 * t).sin() * (-t * 14.0).exp()
+            + 0.4 * (tau * 1810.0 * t).sin() * (-t * 20.0).exp();
+        let click = (rng() * 2.0 - 1.0) * (-t * 90.0).exp();
+        out.push(((0.45 * ring + 0.4 * click) * vol * 32767.0) as i16);
+    }
+    out
+}
+
+/// Short dry switch tick (flashlight on/off).
+pub fn click(vol: f32) -> Vec<i16> {
+    let n = (SAMPLE_RATE as f32 * 0.03) as usize;
+    let mut rng = noise_state(0x71C4);
+    (0..n)
+        .map(|i| {
+            let env = 1.0 - i as f32 / n as f32;
+            ((rng() * 2.0 - 1.0) * env * env * vol * 32767.0) as i16
+        })
+        .collect()
+}
+
+/// Two quick beeps: the security door unlocking.
+pub fn unlock(vol: f32) -> Vec<i16> {
+    let beep = (SAMPLE_RATE as f32 * 0.09) as usize;
+    let gap = (SAMPLE_RATE as f32 * 0.05) as usize;
+    let mut out = Vec::with_capacity(beep * 2 + gap);
+    for (idx, &freq) in [880.0f32, 1320.0].iter().enumerate() {
+        if idx == 1 {
+            out.extend(std::iter::repeat(0i16).take(gap));
+        }
+        let mut phase = 0.0f32;
+        for k in 0..beep {
+            phase += 2.0 * std::f32::consts::PI * freq / SAMPLE_RATE as f32;
+            let env = (1.0 - k as f32 / beep as f32).sqrt();
+            out.push((phase.sin() * env * vol * 32767.0) as i16);
+        }
+    }
+    out
+}
+
 /// Deterministic xorshift noise source in 0..1, shared by the synth and the
 /// panel textures.
 pub fn noise_state(seed: u32) -> impl FnMut() -> f32 {
@@ -163,6 +211,9 @@ pub struct SoundBank {
     pub screech: Handle<AudioSource>,
     pub chime: Handle<AudioSource>,
     pub win: Handle<AudioSource>,
+    pub clank: Handle<AudioSource>,
+    pub click: Handle<AudioSource>,
+    pub unlock: Handle<AudioSource>,
 }
 
 impl SoundBank {
@@ -174,6 +225,9 @@ impl SoundBank {
             screech: audio.add(into_source(screech(0.7))),
             chime: audio.add(into_source(chime(0.45))),
             win: audio.add(into_source(win_jingle(0.5))),
+            clank: audio.add(into_source(clank(0.6))),
+            click: audio.add(into_source(click(0.4))),
+            unlock: audio.add(into_source(unlock(0.4))),
         }
     }
 }
@@ -228,6 +282,9 @@ mod tests {
             ("screech", screech(0.5)),
             ("chime", chime(0.5)),
             ("win", win_jingle(0.5)),
+            ("clank", clank(0.5)),
+            ("click", click(0.5)),
+            ("unlock", unlock(0.5)),
         ] {
             assert!(!samples.is_empty(), "{name} is empty");
             let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
