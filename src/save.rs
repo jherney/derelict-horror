@@ -3,12 +3,12 @@
 
 use std::{env, fs, path::PathBuf};
 
-fn path() -> Option<PathBuf> {
+fn path(name: &str) -> Option<PathBuf> {
     let base = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("APPDATA").map(PathBuf::from))
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-    Some(base.join("derelict").join("best_time"))
+    Some(base.join("derelict").join(name))
 }
 
 /// A stored time is a positive, finite number of seconds.
@@ -18,17 +18,27 @@ pub fn parse(text: &str) -> Option<f32> {
 }
 
 pub fn load() -> Option<f32> {
-    parse(&fs::read_to_string(path()?).ok()?)
+    parse(&read("best_time")?)
 }
 
 pub fn store(secs: f32) {
-    let Some(path) = path() else { return };
+    write("best_time", &format!("{secs:.2}\n"));
+}
+
+/// Contents of a file in the data directory, if present.
+pub fn read(name: &str) -> Option<String> {
+    fs::read_to_string(path(name)?).ok()
+}
+
+/// Best-effort write into the data directory.
+pub fn write(name: &str, text: &str) {
+    let Some(path) = path(name) else { return };
     let written = path
         .parent()
         .map_or(Ok(()), fs::create_dir_all)
-        .and_then(|()| fs::write(&path, format!("{secs:.2}\n")));
+        .and_then(|()| fs::write(&path, text));
     if let Err(err) = written {
-        bevy::log::warn!("could not save best time to {}: {err}", path.display());
+        bevy::log::warn!("could not save {name} to {}: {err}", path.display());
     }
 }
 

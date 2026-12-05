@@ -42,6 +42,7 @@ when it's close.
 | E | Hide in / leave a locker |
 | Enter | Start from the title menu; restart after caught / escaped |
 | Esc | Pause and free the cursor; press Esc or click to resume |
+| O | Open settings from the title or pause screen; Up/Down pick a row, Left/Right adjust mouse sensitivity, master volume or brightness; O or Esc go back (saved next to the best time) |
 
 ## Run it
 
@@ -119,7 +120,7 @@ levels, and the win condition.
 - [ ] Alien limb animation and a proper model silhouette
 - [x] Hiding mechanics (lockers; vents still to do)
 - [x] Stamina for sprinting
-- [ ] Footstep sounds (yours and its), positional audio tuning
+- [x] Footstep sounds (yours and its), positional audio tuning
 - [ ] WASM browser build
-- [ ] Settings menu (sensitivity, volume, brightness)
+- [x] Settings menu (sensitivity, volume, brightness)
 - [ ] Jump-scare variants: false alarms, dead ends, vents opening

@@ -19,6 +19,7 @@ mod map;
 mod perf;
 mod quality;
 mod save;
+mod settings;
 
 use assets::{MaterialBank, MeshBank};
 use audio::SoundBank;
@@ -179,6 +180,8 @@ enum GameState {
     Playing,
     /// Esc pressed: the world is frozen and the cursor is free.
     Paused,
+    /// Settings screen, opened with O from the title or pause screen.
+    Settings,
     Caught,
     Escaped,
 }
@@ -195,7 +198,9 @@ fn escape_action(state: &GameState) -> EscapeAction {
     match state {
         GameState::Playing => EscapeAction::Pause,
         GameState::Paused => EscapeAction::Resume,
-        GameState::Menu | GameState::Caught | GameState::Escaped => EscapeAction::ReleaseCursor,
+        GameState::Menu | GameState::Settings | GameState::Caught | GameState::Escaped => {
+            EscapeAction::ReleaseCursor
+        }
     }
 }
 
@@ -451,6 +456,7 @@ fn main() {
             factor: 1.0,
         })
         .insert_resource(BestTime(save::load()))
+        .add_plugins(settings::SettingsPlugin)
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "DERELICT".into(),
@@ -1022,6 +1028,7 @@ fn resume_on_click(
 
 // ---------------------------------------------------------------------- player
 fn player_look(
+    settings: Res<settings::Settings>,
     motion: Res<AccumulatedMouseMotion>,
     cursors: Query<&CursorOptions, With<PrimaryWindow>>,
     mut root_q: Query<(&mut PlayerRoot, &mut Transform), Without<Camera3d>>,
@@ -1038,8 +1045,9 @@ fn player_look(
         return;
     }
     let d = motion.delta;
-    player.yaw -= d.x * MOUSE_SENS;
-    player.pitch = (player.pitch - d.y * MOUSE_SENS).clamp(-1.45, 1.45);
+    let sens = MOUSE_SENS * settings.sensitivity;
+    player.yaw -= d.x * sens;
+    player.pitch = (player.pitch - d.y * sens).clamp(-1.45, 1.45);
     root_t.rotation = Quat::from_rotation_y(player.yaw);
     if let Ok(mut cam_t) = cam_q.single_mut() {
         cam_t.rotation = Quat::from_rotation_x(player.pitch);
@@ -1051,6 +1059,9 @@ fn player_move(
     time: Res<Time>,
     keycard: Res<Keycard>,
     mut noise: ResMut<Noise>,
+    mut commands: Commands,
+    sounds: Res<SoundBank>,
+    mut stride: Local<(f32, bool)>,
     mut root_q: Query<(&mut PlayerRoot, &mut Transform), Without<Camera3d>>,
     mut cam_q: Query<&mut Transform, (With<Camera3d>, Without<PlayerRoot>)>,
 ) {
@@ -1113,6 +1124,16 @@ fn player_move(
         moved = root_t.translation != p;
         if moved {
             player.bob += speed * dt;
+            stride.0 += (root_t.translation - p).length();
+            if stride.0 >= audio::stride_length(sneaking, sprinting) {
+                stride.0 = 0.0;
+                stride.1 = !stride.1;
+                audio::play_sfx_vol(
+                    &mut commands,
+                    &sounds.steps[stride.1 as usize],
+                    audio::player_step_volume(sneaking, sprinting),
+                );
+            }
         }
     }
 
@@ -1196,6 +1217,7 @@ fn alien_ai(
     player_q: Query<(&Transform, &PlayerRoot), Without<Alien>>,
     mut alien_q: Query<(&mut Alien, &mut Transform), Without<PlayerRoot>>,
     mut next: ResMut<NextState<GameState>>,
+    mut stride: Local<(f32, bool)>,
 ) {
     let (Ok((p_t, player)), Ok((mut alien, mut a_t))) = (player_q.single(), alien_q.single_mut())
     else {
@@ -1214,6 +1236,7 @@ fn alien_ai(
     let player_cell = map::world_to_cell(p_t.translation.x, p_t.translation.z);
 
     let dt = time.delta_secs().min(MAX_STEP);
+    let start_pos = a_t.translation;
     let was_hunting = alien.mode == AlienMode::Hunt;
     track_player(&mut alien, sight, dist, los, dt);
     if hidden && alien.mode == AlienMode::Hunt {
@@ -1318,6 +1341,18 @@ fn alien_ai(
                 catch_player(&mut commands, &sounds, &mut next);
             }
         }
+    }
+
+    // Footfalls: one per stride walked, quieter with distance from the player.
+    stride.0 += (a_t.translation - start_pos).length();
+    if stride.0 >= audio::stride_length(false, alien.mode == AlienMode::Hunt) {
+        stride.0 = 0.0;
+        stride.1 = !stride.1;
+        audio::play_sfx_vol(
+            &mut commands,
+            &sounds.steps[stride.1 as usize],
+            audio::distance_gain(dist),
+        );
     }
 }
 
@@ -1882,7 +1917,7 @@ fn show_menu(mut commands: Commands, best: Res<BestTime>) {
             record.as_str(),
             "WASD move · SHIFT sprint · CTRL sneak · F flashlight",
             "Q throw a can to lure it · E hide in lockers · ESC pause",
-            "ENTER or click to begin",
+            "ENTER or click to begin · O settings",
         ],
         Color::srgb(0.85, 0.2, 0.18),
         Color::srgba(0.0, 0.0, 0.0, 0.78),
@@ -1905,7 +1940,7 @@ fn start_from_menu(
 fn show_paused(mut commands: Commands) {
     end_screen(
         &mut commands,
-        &["PAUSED", "ESC or click to resume"],
+        &["PAUSED", "ESC or click to resume · O settings"],
         Color::srgb(0.8, 0.85, 0.9),
         Color::srgba(0.0, 0.0, 0.0, 0.6),
     );

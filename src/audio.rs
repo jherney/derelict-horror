@@ -164,6 +164,56 @@ pub fn unlock(vol: f32) -> Vec<i16> {
     out
 }
 
+/// Dull footfall: a low thud plus a short burst of filtered noise. `seed`
+/// varies the scuff so left and right feet differ.
+pub fn footstep(vol: f32, seed: u32) -> Vec<i16> {
+    let n = (SAMPLE_RATE as f32 * 0.14) as usize;
+    let mut rng = noise_state(seed);
+    let tau = 2.0 * std::f32::consts::PI;
+    let mut lp = 0.0f32;
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let thud = (tau * 85.0 * t).sin() * (-t * 38.0).exp();
+            lp += 0.25 * ((rng() * 2.0 - 1.0) - lp);
+            let scuff = lp * (-t * 55.0).exp();
+            ((0.6 * thud + 0.5 * scuff) * vol * 32767.0) as i16
+        })
+        .collect()
+}
+
+/// Metres walked between footfalls: short strides when sneaking, long when sprinting.
+pub fn stride_length(sneaking: bool, sprinting: bool) -> f32 {
+    if sneaking {
+        1.1
+    } else if sprinting {
+        2.6
+    } else {
+        1.7
+    }
+}
+
+/// Playback volume (linear, 0..=1) of the player's own footsteps.
+pub fn player_step_volume(sneaking: bool, sprinting: bool) -> f32 {
+    if sneaking {
+        0.2
+    } else if sprinting {
+        1.0
+    } else {
+        0.55
+    }
+}
+
+/// Distance (metres) beyond which the alien's footsteps are inaudible.
+pub const ALIEN_STEP_RANGE: f32 = 18.0;
+
+/// Gain for a sound `dist` metres away: inverse-square-ish falloff reaching
+/// exactly zero at `ALIEN_STEP_RANGE`, 1.0 at point-blank.
+pub fn distance_gain(dist: f32) -> f32 {
+    let x = (1.0 - dist / ALIEN_STEP_RANGE).clamp(0.0, 1.0);
+    x * x
+}
+
 /// Deterministic xorshift noise source in 0..1, shared by the synth and the
 /// panel textures.
 pub fn noise_state(seed: u32) -> impl FnMut() -> f32 {
@@ -214,6 +264,7 @@ pub struct SoundBank {
     pub clank: Handle<AudioSource>,
     pub click: Handle<AudioSource>,
     pub unlock: Handle<AudioSource>,
+    pub steps: [Handle<AudioSource>; 2],
 }
 
 impl SoundBank {
@@ -228,6 +279,10 @@ impl SoundBank {
             clank: audio.add(into_source(clank(0.6))),
             click: audio.add(into_source(click(0.4))),
             unlock: audio.add(into_source(unlock(0.4))),
+            steps: [
+                audio.add(into_source(footstep(0.5, 0x57E1))),
+                audio.add(into_source(footstep(0.5, 0x57E2))),
+            ],
         }
     }
 }
@@ -236,6 +291,17 @@ impl SoundBank {
 /// default (ONCE) would leave it alive forever.
 pub fn play_sfx(commands: &mut Commands, sound: &Handle<AudioSource>) {
     commands.spawn((AudioPlayer::new(sound.clone()), PlaybackSettings::DESPAWN));
+}
+
+/// One-shot sound at a linear volume (0 skips spawning entirely).
+pub fn play_sfx_vol(commands: &mut Commands, sound: &Handle<AudioSource>, volume: f32) {
+    if volume <= 0.0 {
+        return;
+    }
+    commands.spawn((
+        AudioPlayer::new(sound.clone()),
+        PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(volume)),
+    ));
 }
 
 #[cfg(test)]
@@ -285,6 +351,7 @@ mod tests {
             ("clank", clank(0.5)),
             ("click", click(0.5)),
             ("unlock", unlock(0.5)),
+            ("footstep", footstep(0.5, 0x57E1)),
         ] {
             assert!(!samples.is_empty(), "{name} is empty");
             let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
@@ -305,5 +372,21 @@ mod tests {
             assert_eq!(v, b());
             assert!((0.0..=1.0).contains(&v));
         }
+    }
+
+    #[test]
+    fn stride_and_volume_order_sneak_walk_sprint() {
+        assert!(stride_length(true, false) < stride_length(false, false));
+        assert!(stride_length(false, false) < stride_length(false, true));
+        assert!(player_step_volume(true, false) < player_step_volume(false, false));
+        assert!(player_step_volume(false, false) < player_step_volume(false, true));
+    }
+
+    #[test]
+    fn distance_gain_falls_off_to_silence() {
+        assert_eq!(distance_gain(0.0), 1.0);
+        assert!(distance_gain(5.0) > distance_gain(10.0));
+        assert_eq!(distance_gain(ALIEN_STEP_RANGE), 0.0);
+        assert_eq!(distance_gain(ALIEN_STEP_RANGE * 3.0), 0.0);
     }
 }
