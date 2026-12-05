@@ -78,6 +78,8 @@ logs a warning and falls back to `low`.
 Environment variables:
 
 - `DERELICT_QUALITY=low|medium|high` selects a preset; low is the default.
+- `DERELICT_MAP=<n>` pins the ship layout (1-3). Without it the layout is random
+  at launch and changes on every restart.
 - `DERELICT_STATS=1` logs FPS and frame time once a second.
 - `DERELICT_RUN_SECS=<n>` exits after n seconds, so a benchmark run can be
   scripted.
@@ -109,18 +111,42 @@ Environment variables:
 
 ## Tests
 
-`cargo test` covers the map (every open cell reachable, every chase step
+`cargo test` covers every map layout (every open cell reachable, keycard
+reachable before the locked door, lockers beside walls, every chase step
 strictly closer to its target, sight lines blocked by walls), the merged wall
 mesh (only visible faces, outward winding), the WAV container and the synth
 levels, and the win condition.
 
+## Web build
+
+The game compiles for `wasm32-unknown-unknown` (WebGL2). Best times and
+settings are not saved in the browser, and the `DERELICT_*` environment
+variables have no effect there.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install trunk          # or: cargo install wasm-bindgen-cli
+trunk serve                  # dev server using index.html
+trunk build --release        # static site in dist/
+```
+
+Without trunk:
+
+```sh
+cargo build --profile wasm-release --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir web target/wasm32-unknown-unknown/wasm-release/derelict-horror.wasm
+```
+
+then serve `index.html` (which expects `web/derelict-horror.js`) over HTTP.
+Click the canvas to capture the mouse.
+
 ## Roadmap
 
-- [ ] Multiple maps / procedurally generated layouts
-- [ ] Alien limb animation and a proper model silhouette
+- [x] Multiple maps (three hand-authored ship layouts, a new one each restart)
+- [x] Alien limb animation and a proper model silhouette
 - [x] Hiding mechanics (lockers; vents still to do)
 - [x] Stamina for sprinting
 - [x] Footstep sounds (yours and its), positional audio tuning
-- [ ] WASM browser build
+- [x] WASM browser build
 - [x] Settings menu (sensitivity, volume, brightness)
-- [ ] Jump-scare variants: false alarms, dead ends, vents opening
+- [x] Jump-scare variants: false alarms, dead ends, vents opening (`src/scares.rs`; vents are scare dressing, not a hiding spot)

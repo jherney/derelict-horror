@@ -1,8 +1,10 @@
 //! Best-time persistence: one number in a text file under the user's data
 //! directory. Every failure is non-fatal; the game just forgets the record.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::{env, fs, path::PathBuf};
 
+#[cfg(not(target_arch = "wasm32"))]
 fn path(name: &str) -> Option<PathBuf> {
     let base = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -26,11 +28,23 @@ pub fn store(secs: f32) {
 }
 
 /// Contents of a file in the data directory, if present.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read(name: &str) -> Option<String> {
     fs::read_to_string(path(name)?).ok()
 }
 
+/// The browser build has no data directory: nothing is remembered.
+#[cfg(target_arch = "wasm32")]
+pub fn read(_name: &str) -> Option<String> {
+    None
+}
+
+/// The browser build has no data directory: writes are dropped.
+#[cfg(target_arch = "wasm32")]
+pub fn write(_name: &str, _text: &str) {}
+
 /// Best-effort write into the data directory.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write(name: &str, text: &str) {
     let Some(path) = path(name) else { return };
     let written = path

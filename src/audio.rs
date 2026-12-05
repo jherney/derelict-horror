@@ -204,6 +204,57 @@ pub fn player_step_volume(sneaking: bool, sprinting: bool) -> f32 {
     }
 }
 
+/// Loud distant bang for a false alarm: a low thud with a ringing, slowly
+/// decaying metal tail.
+pub fn alarm_bang(vol: f32) -> Vec<i16> {
+    let n = (SAMPLE_RATE as f32 * 1.1) as usize;
+    let mut out = Vec::with_capacity(n);
+    let mut rng = noise_state(0xBA46);
+    let tau = 2.0 * std::f32::consts::PI;
+    for i in 0..n {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let thud = (tau * 55.0 * t).sin() * (-t * 7.0).exp();
+        let ring = (tau * 310.0 * t).sin() * (-t * 4.0).exp()
+            + 0.5 * (tau * 790.0 * t).sin() * (-t * 6.0).exp();
+        let crack = (rng() * 2.0 - 1.0) * (-t * 60.0).exp();
+        out.push(((0.45 * thud + 0.25 * ring + 0.25 * crack) * vol * 32767.0) as i16);
+    }
+    out
+}
+
+/// Vent grate popping open: a metallic clank followed by a hissing gust.
+pub fn vent_open(vol: f32) -> Vec<i16> {
+    let n = (SAMPLE_RATE as f32 * 1.2) as usize;
+    let mut out = Vec::with_capacity(n);
+    let mut rng = noise_state(0x7E47);
+    let tau = 2.0 * std::f32::consts::PI;
+    let mut lp = 0.0f32;
+    for i in 0..n {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let clank = (tau * 660.0 * t).sin() * (-t * 22.0).exp()
+            + 0.5 * (tau * 1480.0 * t).sin() * (-t * 30.0).exp();
+        // Hiss: noise through a one-pole filter, swelling in then fading.
+        lp += 0.5 * ((rng() * 2.0 - 1.0) - lp);
+        let env = ((t - 0.08).max(0.0) * 14.0).min(1.0) * (-(t - 0.08).max(0.0) * 2.2).exp();
+        out.push(((0.4 * clank + 0.35 * lp * env) * vol * 32767.0) as i16);
+    }
+    out
+}
+
+/// Short dissonant stinger for entering a dead end.
+pub fn stinger(vol: f32) -> Vec<i16> {
+    let n = (SAMPLE_RATE as f32 * 0.7) as usize;
+    let mut out = Vec::with_capacity(n);
+    let tau = 2.0 * std::f32::consts::PI;
+    for i in 0..n {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let env = (t * 60.0).min(1.0) * (-t * 4.5).exp();
+        let s = (tau * 233.0 * t).sin() + (tau * 247.0 * t).sin() + 0.6 * (tau * 349.0 * t).sin();
+        out.push((0.28 * s * env * vol * 32767.0) as i16);
+    }
+    out
+}
+
 /// Distance (metres) beyond which the alien's footsteps are inaudible.
 pub const ALIEN_STEP_RANGE: f32 = 18.0;
 
@@ -351,6 +402,9 @@ mod tests {
             ("clank", clank(0.5)),
             ("click", click(0.5)),
             ("unlock", unlock(0.5)),
+            ("alarm_bang", alarm_bang(0.5)),
+            ("vent_open", vent_open(0.5)),
+            ("stinger", stinger(0.5)),
             ("footstep", footstep(0.5, 0x57E1)),
         ] {
             assert!(!samples.is_empty(), "{name} is empty");

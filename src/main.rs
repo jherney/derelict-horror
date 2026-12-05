@@ -13,12 +13,14 @@ use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
+mod alien_model;
 mod assets;
 mod audio;
 mod map;
 mod perf;
 mod quality;
 mod save;
+mod scares;
 mod settings;
 
 use assets::{MaterialBank, MeshBank};
@@ -466,6 +468,7 @@ fn main() {
             ..default()
         }))
         .add_plugins(perf::PerfPlugin)
+        .add_plugins(scares::ScarePlugin)
         .init_state::<GameState>()
         .init_resource::<Collected>()
         .init_resource::<Keycard>()
@@ -500,6 +503,7 @@ fn main() {
             Update,
             (grab_cursor_on_click, handle_escape, resume_on_click),
         )
+        .add_systems(Update, alien_model::animate_alien_limbs)
         .add_systems(Update, start_from_menu.run_if(in_state(GameState::Menu)))
         .add_systems(OnEnter(GameState::Menu), show_menu)
         .add_systems(OnExit(GameState::Menu), clear_messages)
@@ -525,12 +529,14 @@ fn setup(
 ) {
     // Build the pathfinding tables during loading, not during the first chase.
     map::warm();
+    map::select_next(true);
 
     let (mesh_bank, mats) = assets::build(&mut images, &mut meshes, &mut materials);
     let sounds = SoundBank::load(&mut audio_assets);
 
     // --- static environment (never respawned) -------------------------------
     build_environment(&mut commands, &mesh_bank, &mats);
+    build_layout_props(&mut commands, &mesh_bank, &mats);
 
     // --- round entities -----------------------------------------------------
     spawn_player(&mut commands, &quality);
@@ -577,6 +583,11 @@ fn build_environment(commands: &mut Commands, mesh_bank: &MeshBank, mats: &Mater
         Transform::default(),
     ));
 
+}
+
+/// Everything in the ship that depends on the chosen layout and is not the
+/// merged wall mesh: tagged `Round` so a restart can swap the layout.
+fn build_layout_props(commands: &mut Commands, mesh_bank: &MeshBank, mats: &MaterialBank) {
     // sparse red emergency lights
     let mut placed = 0;
     for r in 0..map::H {
@@ -591,6 +602,7 @@ fn build_environment(commands: &mut Commands, mesh_bank: &MeshBank, mats: &Mater
                         ..default()
                     },
                     Transform::from_xyz(x, map::WALL_H - 0.35, z),
+                    Round,
                 ));
                 placed += 1;
             }
@@ -605,12 +617,14 @@ fn build_environment(commands: &mut Commands, mesh_bank: &MeshBank, mats: &Mater
                 Mesh3d(mesh_bank.unit_box.clone()),
                 MeshMaterial3d(mats.pod.clone()),
                 Transform::from_xyz(x + offset, 1.5, z).with_scale(Vec3::new(0.3, 3.0, 0.3)),
+                Round,
             ));
         }
         commands.spawn((
             Mesh3d(mesh_bank.unit_box.clone()),
             MeshMaterial3d(mats.pod.clone()),
             Transform::from_xyz(x, 2.9, z).with_scale(Vec3::new(2.5, 0.3, 0.5)),
+            Round,
         ));
         commands.spawn((
             PointLight {
@@ -621,6 +635,7 @@ fn build_environment(commands: &mut Commands, mesh_bank: &MeshBank, mats: &Mater
             },
             Transform::from_xyz(x, 2.2, z),
             PodLight,
+            Round,
         ));
     }
 
@@ -647,6 +662,7 @@ fn build_environment(commands: &mut Commands, mesh_bank: &MeshBank, mats: &Mater
             MeshMaterial3d(mats.locker.clone()),
             Transform::from_translation(pos + Vec3::Y).with_scale(size),
             Locker,
+            Round,
         ));
     }
 }
@@ -700,31 +716,13 @@ fn spawn_alien(commands: &mut Commands, mesh_bank: &MeshBank, mats: &MaterialBan
     commands
         .spawn((
             Alien::new(AlienMode::Wander, (c, r)),
+            alien_model::AlienGait::default(),
             Transform::from_xyz(x, 0.0, z),
             Visibility::default(),
             Round,
         ))
         .with_children(|root| {
-            // torso
-            root.spawn((
-                Mesh3d(mesh_bank.unit_box.clone()),
-                MeshMaterial3d(mats.alien_skin.clone()),
-                Transform::from_xyz(0.0, 1.05, 0.0).with_scale(Vec3::new(0.7, 1.7, 0.45)),
-            ));
-            // head
-            root.spawn((
-                Mesh3d(mesh_bank.unit_box.clone()),
-                MeshMaterial3d(mats.alien_skin.clone()),
-                Transform::from_xyz(0.0, 2.05, 0.05).with_scale(Vec3::new(0.45, 0.42, 0.35)),
-            ));
-            // eyes
-            for off in [-0.12, 0.12] {
-                root.spawn((
-                    Mesh3d(mesh_bank.sphere.clone()),
-                    MeshMaterial3d(mats.alien_eye.clone()),
-                    Transform::from_xyz(off, 2.1, 0.24).with_scale(Vec3::splat(0.09)),
-                ));
-            }
+            alien_model::spawn_body(root, mesh_bank, mats);
             // faint red glow so you can glimpse it in the dark
             root.spawn((
                 PointLight {
@@ -1959,6 +1957,7 @@ fn restart_game(
     kb: Res<ButtonInput<KeyCode>>,
     round: Query<Entity, Or<(With<Round>, With<Message>)>>,
     mesh_bank: Res<MeshBank>,
+    mut meshes: ResMut<Assets<Mesh>>,
     mats: Res<MaterialBank>,
     quality: Res<Quality>,
     mut collected: ResMut<Collected>,
@@ -1977,6 +1976,12 @@ fn restart_game(
     keycard.0 = false;
     timer.0 = 0.0;
     noise.0.clear();
+    // A new round plays on a new ship: swap the wall mesh and the props.
+    map::select_next(false);
+    meshes
+        .insert(&mesh_bank.walls, assets::wall_mesh())
+        .expect("the wall mesh handle is strong, so its asset slot exists");
+    build_layout_props(&mut commands, &mesh_bank, &mats);
     spawn_player(&mut commands, &quality);
     spawn_alien(&mut commands, &mesh_bank, &mats);
     spawn_pickups(&mut commands, &mesh_bank, &mats);
